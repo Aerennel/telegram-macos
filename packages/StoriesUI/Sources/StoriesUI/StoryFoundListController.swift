@@ -72,6 +72,11 @@ final class StorySearch: LoomBoundLibrary {
     }
 }
 
+func storyVenueDistance(from result: UserLocationRequestResult, to venue: CLLocation) -> Double? {
+    guard case let .success(location) = result else { return nil }
+    return venue.distance(from: CLLocation(latitude: location.latitude, longitude: location.longitude))
+}
+
 private func storyVenue(_ coordinate: CLLocationCoordinate2D, screen: LoomScreenController) -> Disposable {
     weak var screen = screen
     let place = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
@@ -88,8 +93,8 @@ private func storyVenue(_ coordinate: CLLocationCoordinate2D, screen: LoomScreen
 
     let requests = DisposableSet()
     requests.add((FeatureNavigationHooks.shared.requestUserLocation() |> deliverOnMainQueue).start(next: { result in
-        if case let .success(location) = result {
-            meters = place.distance(from: CLLocation(latitude: location.latitude, longitude: location.longitude))
+        if let distance = storyVenueDistance(from: result, to: place) {
+            meters = distance
             publish()
         }
     }))
