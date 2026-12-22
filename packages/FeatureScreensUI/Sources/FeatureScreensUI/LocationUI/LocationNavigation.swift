@@ -6,11 +6,20 @@ import SwiftSignalKit
 import TelegramContext
 import TelegramCore
 
+private func navigationLocationSample(_ location: CLLocation) -> UserLocationSample {
+    let courseAccuracy: Double?, speedAccuracy: Double?
+    if #available(macOS 10.15.4, *) { courseAccuracy = location.courseAccuracy } else { courseAccuracy = nil }
+    if #available(macOS 10.15, *) { speedAccuracy = location.speedAccuracy } else { speedAccuracy = nil }
+    return (latitude: location.coordinate.latitude, longitude: location.coordinate.longitude, altitude: location.altitude,
+            horizontalAccuracy: location.horizontalAccuracy, verticalAccuracy: location.verticalAccuracy,
+            course: location.course, speed: location.speed, courseAccuracy: courseAccuracy, speedAccuracy: speedAccuracy)
+}
+
 public enum LocationNavigation {
     public static func requestLocation() -> Signal<UserLocationRequestResult, NoError> { navigationResults(from: requestUserLocation()) }
     static func navigationResults(from request: Signal<UserLocationResult, UserLocationError>) -> Signal<UserLocationRequestResult, NoError> {
         request |> map { result -> UserLocationRequestResult in
-            switch result { case let .success(location): return .success(location) }
+            switch result { case let .success(location): return .success(navigationLocationSample(location)) }
         } |> `catch` { error -> Signal<UserLocationRequestResult, NoError> in
             switch error {
             case .restricted: return .single(.restricted)

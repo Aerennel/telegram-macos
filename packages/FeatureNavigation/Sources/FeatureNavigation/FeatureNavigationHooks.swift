@@ -1,5 +1,4 @@
 import Cocoa
-import CoreLocation
 import LoomAppKit
 import TelegramCore
 import Postbox
@@ -81,15 +80,6 @@ public enum BoostChannelSource: Equatable {
     case noAds(Int32)
     case autotranslation(Int32)
     case wearStatus
-}
-
-public enum UserLocationRequestResult {
-    case success(CLLocation)
-    case restricted
-    case notDetermined
-    case denied
-    case wifiRequired
-    case disabled
 }
 
 public struct SponsoredReportOption: Equatable {

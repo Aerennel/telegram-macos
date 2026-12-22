@@ -1,4 +1,5 @@
 import CoreLocation
+import FeatureNavigation
 import LoomCore
 import MapKit
 import SwiftSignalKit
@@ -7,10 +8,32 @@ import XCTest
 
 final class LocationLoomScreensTests: XCTestCase {
     func testNavigationRequestPreservesLocationAndMapsEachFailure() {
-        let location = CLLocation(latitude: 37, longitude: -122)
-        var delivered: CLLocation?
+        let coordinate = CLLocationCoordinate2D(latitude: 37.5, longitude: -122.25)
+        let date = Date(timeIntervalSinceReferenceDate: 0)
+        let location: CLLocation
+        let courseAccuracy: Double?, speedAccuracy: Double?
+        if #available(macOS 10.15.4, *) {
+            location = CLLocation(coordinate: coordinate, altitude: -8, horizontalAccuracy: 11, verticalAccuracy: 4,
+                                  course: 124, courseAccuracy: 0.5, speed: 3, speedAccuracy: 0.75, timestamp: date)
+            courseAccuracy = 0.5
+            speedAccuracy = 0.75
+        } else {
+            location = CLLocation(coordinate: coordinate, altitude: -8, horizontalAccuracy: 11, verticalAccuracy: 4,
+                                  course: 124, speed: 3, timestamp: date)
+            courseAccuracy = nil
+            if #available(macOS 10.15, *) { speedAccuracy = location.speedAccuracy } else { speedAccuracy = nil }
+        }
+        var delivered: UserLocationSample?
         LocationNavigation.navigationResults(from: .single(.success(location))).start(next: { if case let .success(loc) = $0 { delivered = loc } }).dispose()
-        XCTAssertEqual(delivered, location)
+        XCTAssertEqual(delivered?.latitude, coordinate.latitude)
+        XCTAssertEqual(delivered?.longitude, coordinate.longitude)
+        XCTAssertEqual(delivered?.altitude, -8)
+        XCTAssertEqual(delivered?.horizontalAccuracy, 11)
+        XCTAssertEqual(delivered?.verticalAccuracy, 4)
+        XCTAssertEqual(delivered?.course, 124)
+        XCTAssertEqual(delivered?.speed, 3)
+        XCTAssertEqual(delivered?.courseAccuracy, courseAccuracy)
+        XCTAssertEqual(delivered?.speedAccuracy, speedAccuracy)
 
         for failure: UserLocationError in [.restricted, .notDetermined, .denied, .wifiRequired, .disabled] {
             var emitted = false
