@@ -1,0 +1,252 @@
+# Isolated fork verification. Manual only; no automatic triggers, cache, app binary export, signing integration or publishing.
+workflows:
+  stories-venue-verify:
+    name: Stories venue verification (free personal M2; manual)
+    instance_type: mac_mini_m2
+    inputs:
+      capMinutes:
+        description: Whole minutes for this one run, 1..120 and no more than the verified free M2 balance.
+        type: number
+      freeM2Remaining:
+        description: Remaining free personal M2 minutes just verified in the dashboard. Do not start with paid billing or another CI job active.
+        type: number
+    max_build_duration: ${{ inputs.capMinutes }}
+    environment:
+      xcode: '27.1'
+      vars:
+        CM_RECURSIVE_SUBMODULE_INIT: 'false'
+        CM_CLONE_DEPTH: '2'
+        LOOM_CAP: ${{ inputs.capMinutes }}
+        LOOM_FREE_BALANCE: ${{ inputs.freeM2Remaining }}
+    scripts:
+      - name: Verify the exact fork, run the early Apple smoke, then required native and reference checks
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          python3 -I - <<'PY_VERIFY'
+          """One manual Codemagic VM. Reuse ONLY named, SHA-pinned command bodies from the fork workflow."""
+          from pathlib import Path
+          import hashlib, json, os, re, signal, subprocess, sys, tempfile, time
+          BASE="5aa755f1604a7675080fc0fbfa82cc779a6bb793"
+          SOURCE="633d5250f9958238793373713108dded0fe7ff5a"
+          PATCH="eb8976860f09e5bfb2237deda9f9eb34f2ce923a143f6e7249e6031c44c8bd48"
+          POLICY="53fe49179eb5904789e559772e8871f7282241d7"
+          WF=".github/workflows/loom-baseline.yml"
+          WF_BLOB="f34264e65bf9b1c249a85135224879822a9c4424"
+          WF_SHA="51867be3b079b800b25f5f5715605ec0aba5f5acdcab8515ed07ef18c13b3c98"
+          BRANCH="ci/codemagic-stories-verify-633d5250"
+          FORK="https://github.com/Aerennel/telegram-macos.git"
+          UPSTREAM="https://github.com/TelegramMessenger/telegram-macos.git"
+          DEVELOPER="/Applications/Xcode-27.1.app/Contents/Developer"
+          EXPECTED={
+           "raw":"b590e7829c76e99ef421e7f71f491f5df9a5f648f0b40361310fda4a1e7d42b9",
+           "smoke":"cd56e216241f631800fbfcd10e8efae111a08032ad80624febc4040b94a6e96b",
+           "setup":"08a2c1c3038c68adf45ea5dda4f1eadf8647613d56188936ba6610849a5a22b1",
+           "compat":"4631927861f8ee18b517614da17eeb594952703dce51d7a7decdef98c24baa17",
+           "native":"e78911688bcadbda79e72d9630e1e33286bed0e232a470418c806e677c29e3f0",
+           "prepare":"7ecef3f0f451fa70b1b2e51c75cd46b7f146f9ec698afa43d3905e30e82e6820",
+           "harness":"aa3c56ba9253456dc466fc4d083f883f48acf4acd354024eecf67a10ad880473",
+           "focused":"fc3e8c1ba154688e0ca35d5bf8036cc29c895d423369a3cd79a3f264855a80b1",
+           "suites":"3c349741755c0072e17a8b6d359220e1f8bd13a0a1b1318df5796102d8454948",
+           "app":"77f7b727a9b0d0765413df9c51310898c06b320c0cc6f85f49c57b60e381bf47",
+           "revert":"0f66f6263b6bae92208a6fd961d980c89a5be4ce48e4d3ea143c59cdf9038e21",
+           "clean":"18c0b6da8d7bc625d7ac620dc1cf85952da105ff55af6a068080f8043e564e80",
+           "tc":"e58a76467cf6401f20c632036b9eb9dd86988c82694812e0944ca92884f6c0ac",
+          }
+          def need(ok,msg):
+              if not ok: raise ValueError(msg)
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def note(*s):print(*s,flush=True)
+          def integer(s):
+              need(re.fullmatch(r"[0-9]+",s) is not None,"budget and available balance must be whole free M2 minutes");return int(s)
+          def budget(env):
+              cap,remaining=integer(env.get("LOOM_CAP","")),integer(env.get("LOOM_FREE_BALANCE",""))
+              need(1<=cap<=120 and cap<=remaining,"refusing to build beyond the verified remaining free M2 minutes or 120-minute maximum")
+              return cap
+          def scope(env):
+              need(env.get("CM_TRIGGER_SOURCE")=="api" and env.get("CM_PULL_REQUEST","false").lower()!="true","manual UI launch only; not a webhook, schedule or pull request")
+              need(env.get("CM_BRANCH")==BRANCH and env.get("CM_REPO_SLUG","").lower() in {"","aerennel/telegram-macos"},"unexpected configuration branch or repository")
+              need(re.fullmatch(r"[0-9a-f]{40}",env.get("CM_COMMIT","")) is not None,"missing immutable configuration commit")
+          def extract(raw):
+              # Not a general YAML loader: this exact known UTF-8 file and every literal command body are independently SHA checked.
+              need(sha(raw)==WF_SHA,"reference workflow bytes changed")
+              lint,mac=raw.decode().split("\n  mac:\n",1)
+              def command(region,selector):
+                  anchor="      - "+selector+"\n"
+                  need(region.count(anchor)==1,"missing/nonunique pinned step: "+selector)
+                  block=re.split(r"\n      - ",region.split(anchor,1)[1],maxsplit=1)[0]
+                  m=re.search(r"^        run: ([^\n]*)\n?",block,re.M)
+                  need(m is not None,"pinned step contains no run command")
+                  if m[1]!="|":return m[1]
+                  body=[]
+                  for line in block[m.end():].splitlines():
+                      if line and not line.startswith("          "):break
+                      body.append(line[10:] if line else "")
+                  return "\n".join(body).rstrip("\n")+"\n"
+              commands={}
+              for k,target in EXPECTED.items():
+                  cmd=command(lint,"name: Run raw checks and repository precommit on both trees; record every exit") if k=="raw" else command(mac,"id: "+k)
+                  need(sha(cmd.encode())==target,"changed pinned command "+k)
+                  # Provider-neutral local files only. No GitHub token, action invocation, summary upload or signing profile.
+                  cmd=cmd.replace("GITHUB_STEP_SUMMARY","LOOM_SUMMARY").replace("RUNNER_TEMP","LOOM_TMP")
+                  need("GITHUB_" not in cmd and chr(36)+"{{" not in cmd,"unadapted provider-dependent command: "+k)
+                  commands[k]=cmd
+              return commands
+          def readgit(root,*args):
+              return subprocess.check_output(["git","-C",str(root),*args],stderr=subprocess.DEVNULL)
+          def fingerprint_config(root,en):
+              ref=en["CM_COMMIT"]
+              need(readgit(root,"rev-list","--parents","-n1","HEAD").decode().strip()==ref+" "+POLICY,"configuration is not the single child of the reviewed fork CI commit")
+              need(readgit(root,"diff","--name-status",POLICY,ref).decode().splitlines()==["A\tcodemagic.yaml"],"configuration branch must only add codemagic.yaml")
+              need(readgit(root,"rev-parse","HEAD:"+WF).decode().strip()==WF_BLOB,"unexpected reference workflow Git blob")
+              need(readgit(root,"show",ref+":codemagic.yaml")== (root/"codemagic.yaml").read_bytes(),"configured YAML changed in working tree")
+              raw=readgit(root,"show",POLICY+":"+WF);need(raw==(root/WF).read_bytes(),"reference workflow changed in working tree")
+              return extract(raw)
+          BOOT='''
+          git ls-remote --exit-code "$PUBLIC_FORK" "refs/heads/$CONFIG_BRANCH" > "$LOOM_TMP/fork-tip"
+          test "$(cut -f1 "$LOOM_TMP/fork-tip")" = "$CONFIG_COMMIT"
+          git init -q "$LOOM_TMP/candidate"
+          git -C "$LOOM_TMP/candidate" remote add origin "$PUBLIC_FORK"
+          git -C "$LOOM_TMP/candidate" fetch --no-tags --depth=2 origin "$CANDIDATE_SHA"
+          git -C "$LOOM_TMP/candidate" checkout -q --detach FETCH_HEAD
+          cd "$LOOM_TMP/candidate"
+          test "$(git rev-list --parents -n1 HEAD)" = "$CANDIDATE_SHA $BASE_SHA"
+          test "$(git diff --no-ext-diff --binary --full-index "$BASE_SHA" "$CANDIDATE_SHA" | shasum -a 256 | cut -d' ' -f1)" = "$PATCH_SHA256"
+          git diff --check "$BASE_SHA" HEAD
+          git diff --name-status "$BASE_SHA" HEAD
+          git update-ref refs/remotes/origin/loom "$BASE_SHA"
+          test "$(uname -m)" = arm64; test "$(uname -s)" = Darwin
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version | tee "$LOOM_TMP/xcode-version.txt"
+          grep -Fx 'Xcode 27.1' "$LOOM_TMP/xcode-version.txt"; grep -Fx 'Build version 27A9275' "$LOOM_TMP/xcode-version.txt"
+          sw_vers; xcrun swift --version; df -h .
+          '''
+          LINTSET='''
+          git init -q "$LOOM_TMP/upstream-base"
+          git -C "$LOOM_TMP/upstream-base" remote add origin "$PUBLIC_UPSTREAM"
+          git -C "$LOOM_TMP/upstream-base" fetch --no-tags --depth=1 origin "$BASE_SHA"
+          git -C "$LOOM_TMP/upstream-base" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$LOOM_TMP/upstream-base" rev-parse HEAD)" = "$BASE_SHA"
+          for tree in upstream-base candidate; do
+            git -C "$tree" update-ref refs/remotes/origin/loom "$BASE_SHA"
+            for n in 1 2 3 4; do
+              if git -C "$tree" submodule update --init --depth 1 -- packages/Loom tools/agent-harness; then break; fi
+              test "$n" != 4 || exit 1; sleep "$((10*n))"
+            done
+            for p in packages/Loom tools/agent-harness; do
+              test "$(git -C "$tree/$p" rev-parse HEAD)" = "$(git -C "$tree" rev-parse "HEAD:$p")"
+            done
+          done
+          '''
+          RUST=r'''
+          pin=submodules/telegram-ios/third-party/mtproto-engine/rust-toolchain.toml
+          test -s "$pin"
+          channel="$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$pin")"
+          case "$channel" in ""|*[!0-9A-Za-z._-]*) echo 'Missing/invalid pinned Rust channel'; exit 2 ;; esac
+          if command -v rustup >/dev/null && test -x "$(dirname "$(command -v rustup)")/cargo"; then rustbin="$(dirname "$(command -v rustup)")"
+          elif test -x "$HOME/.cargo/bin/rustup" && test -x "$HOME/.cargo/bin/cargo"; then rustbin="$HOME/.cargo/bin"
+          else
+            brew install rustup
+            rustbin="$(brew --prefix rustup)/bin"
+          fi
+          test -x "$rustbin/rustup" && test -x "$rustbin/cargo"
+          export PATH="$rustbin:$PATH"
+          if ! cargo --version; then
+            rustup toolchain install "$channel" --profile minimal
+            rustup default "$channel"    # disposable VM only; package build scripts retain their own pinned toolchains
+          fi
+          rustup --version; cargo --version; rustc -Vv
+          printf '%s\n' "$rustbin" > "$LOOM_TMP/rust-bin"
+          '''
+          ORDER="bootstrap smoke lintsetup raw setup rust compat native prepare harness focused suites app revert clean tc".split()
+          def child_env(parent,root):
+              # No provider account/API/SSH tokens in source subprocesses: anonymous public HTTPS for Git.
+              env={n:parent[n] for n in ("HOME","PATH","TMPDIR","LANG","LC_ALL","USER","LOGNAME","SHELL","HOMEBREW_PREFIX","HOMEBREW_CELLAR","HOMEBREW_REPOSITORY","CARGO_HOME","RUSTUP_HOME") if n in parent}
+              env.update({"CI":"true","GIT_CONFIG_GLOBAL":"/dev/null","GIT_CONFIG_NOSYSTEM":"1","GIT_TERMINAL_PROMPT":"0","GIT_ASKPASS":"/usr/bin/false","GIT_SSH_COMMAND":"/usr/bin/false",
+                          "GIT_CONFIG_COUNT":"2","GIT_CONFIG_KEY_0":"credential.helper","GIT_CONFIG_VALUE_0":"","GIT_CONFIG_KEY_1":"url.https://github.com/.insteadOf","GIT_CONFIG_VALUE_1":"git@github.com:",
+                          "GIT_HTTP_LOW_SPEED_LIMIT":"1","GIT_HTTP_LOW_SPEED_TIME":"60",
+                          "CMAKE_POLICY_VERSION_MINIMUM":"3.5","CARGO_PROFILE_RELEASE_STRIP":"false","HOMEBREW_NO_AUTO_UPDATE":"1","HOMEBREW_NO_INSTALL_CLEANUP":"1","PYTHONUNBUFFERED":"1",
+                          "DEVELOPER_DIR":DEVELOPER,"BASE_SHA":BASE,"CANDIDATE_SHA":SOURCE,"PATCH_SHA256":PATCH,"LOOM_TMP":str(root),
+                          "LOOM_SUMMARY":str(root/"evidence.md"),"DD":str(root/"loom-dd"),"PUBLIC_FORK":FORK,"PUBLIC_UPSTREAM":UPSTREAM,"CONFIG_BRANCH":BRANCH,"CONFIG_COMMIT":parent["CM_COMMIT"]})
+              return env
+          class Run:
+              def __init__(self,tmp,env,deadline,proof=None):
+                  self.tmp=tmp;self.env=env;self.deadline=deadline;self.results={};self.offset=0;self.proof=proof
+                  if proof:
+                      self.event("plan","PENDING",None,{"config":env["CONFIG_COMMIT"],"candidate":SOURCE,"base":BASE,"patchSha256":PATCH,"phases":ORDER})
+              def event(self,key,status,code,extra=None):
+                  if self.proof:
+                      row={"phase":key,"status":status,"exit":code,"utc":time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime())}
+                      if extra:row.update(extra)
+                      with self.proof.open("a",encoding="utf-8") as f:print(json.dumps(row,sort_keys=True),file=f,flush=True)
+              def output(self):
+                  p=Path(self.env["LOOM_SUMMARY"])
+                  if p.is_file():
+                      with p.open("rb") as f:
+                          f.seek(self.offset);new=f.read();self.offset=f.tell()
+                      if new:note(new.decode(errors="replace").rstrip())
+              def phase(self,key,cmd,work,deps=(),any_attempt=None):
+                  def finish(tag,rc):
+                      self.results[key]=(tag,rc);self.event(key,tag,rc if isinstance(rc,int) else None);self.output();note("END",key,tag,"exit="+str(rc))
+                  if any(self.results.get(k)!=("PASS",0) for k in deps) or (any_attempt and self.results.get(any_attempt,("",))[0] not in {"PASS","FAIL","TIMEOUT"}):
+                      return finish("BLOCKED: prerequisite","not run")
+                  left=self.deadline-time.monotonic()
+                  if left<=0:return finish("BLOCKED: budget","not run")
+                  self.event(key,"RUNNING",None);note("START",key,"remaining script budget seconds",int(left))
+                  try:proc=subprocess.Popen(["/bin/bash","-euo","pipefail","-c",cmd],cwd=work,env=self.env,start_new_session=True)
+                  except OSError as err:
+                      note("Phase could not start:",err);return finish("FAIL",127)
+                  try:
+                      rc=proc.wait(timeout=max(0.01,left))
+                      return finish("PASS" if rc==0 else "FAIL",rc)
+                  except subprocess.TimeoutExpired:
+                      try:os.killpg(proc.pid,signal.SIGTERM)
+                      except ProcessLookupError:pass
+                      try:proc.wait(timeout=4)
+                      except subprocess.TimeoutExpired:pass
+                      # A subprocess can outlive its shell. Stop any remaining members of our private process group.
+                      try:os.killpg(proc.pid,signal.SIGKILL)
+                      except ProcessLookupError:pass
+                      proc.wait()
+                      for filename in {"native":"native.log","focused":"StoriesUITests-focused.log","suites":"StoriesUITests-full.log","app":"app.log"}.get(key,"").split():
+                          p=self.tmp/filename
+                          if p.is_file():
+                              with p.open("rb") as f:
+                                  f.seek(max(0,p.stat().st_size-16000));note("Partial diagnostic, not completion:",f.read().decode(errors="replace")[-5000:])
+                      return finish("TIMEOUT",124)
+              def final(self):
+                  self.output();note("FINAL: reported scope and actual exit/status of every required gate")
+                  for key in ORDER:note(key,*self.results.get(key,("NOT EXECUTED","unknown")))
+                  rc=int(any(self.results.get(k)!=("PASS",0) for k in ORDER));self.event("final","INCOMPLETE/FAILED" if rc else "PASS",rc);return rc
+          def main():
+              en=os.environ;scope(en);cap=budget(en);cfg=Path(en["CM_BUILD_DIR"]).resolve()
+              body=fingerprint_config(cfg,en);root=Path(tempfile.mkdtemp(prefix="loom-codemagic-")).resolve()
+              need(root!=cfg and cfg not in root.parents,"use a private ephemeral scratch outside the connected checkout")
+              env=child_env(en,root);cand=root/"candidate"
+              proof=cfg/"codemagic-proof";proof.mkdir(mode=0o700,exist_ok=False)
+              phasefile=proof/"phase-results.jsonl";phasefile.touch(mode=0o600,exist_ok=False)
+              summary=proof/"test-evidence.md";summary.touch(mode=0o600,exist_ok=False);env["LOOM_SUMMARY"]=str(summary)
+              note("Manual M2 only. Provider wall limit",cap,"minutes. Only two plain-text proof files; no persistent cache, app binaries, distribution signing, or publishing. The native XCTest bundle can use its existing local ad-hoc identity, never a signing certificate. GitHub checks are not updated by this script.")
+              note("REQUIRED PHASES (not executed yet):",*ORDER);note("Exact source",SOURCE,"parent",BASE,"patch",PATCH)
+              # The provider enforces the absolute cap including service setup; reserve 75 seconds inside the script to log unfinished phases.
+              r=Run(root,env,time.monotonic()+max(0,cap*60-75),phasefile);q=r.phase
+              q("bootstrap",BOOT,root)
+              q("smoke",body["smoke"],cand,("bootstrap",))
+              q("lintsetup",LINTSET,root,("bootstrap",));q("raw",body["raw"],root,("lintsetup",))
+              q("setup",body["setup"],cand,("bootstrap",));q("rust",RUST,cand,("setup",))
+              if r.results["rust"]==("PASS",0):
+                  rustbin=Path((root/"rust-bin").read_text().strip());need(rustbin.is_absolute() and (rustbin/"rustup").is_file() and (rustbin/"cargo").is_file(),"missing selected Rust tools")
+                  env["PATH"]=str(rustbin)+os.pathsep+env["PATH"]
+              q("compat",body["compat"],cand,("setup",))
+              q("native",body["native"],cand,("compat","rust"));q("prepare",body["prepare"],cand,("native",))
+              q("harness",body["harness"],cand,("bootstrap",))
+              for k in ("focused","suites"):q(k,body[k],cand,("native","prepare","harness"))
+              q("app",body["app"],cand,("native","prepare"))
+              q("revert",body["revert"],cand,any_attempt="compat");q("clean",body["clean"],cand,("revert",))
+              q("tc",body["tc"],cand,("revert","native"))
+              return r.final()
+          if __name__=="__main__":sys.exit(main())
+          PY_VERIFY
+    artifacts:
+      - codemagic-proof/phase-results.jsonl
+      - codemagic-proof/test-evidence.md
