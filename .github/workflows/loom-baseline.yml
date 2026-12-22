@@ -9,8 +9,8 @@ concurrency:
   group: loom-fork-verification
   cancel-in-progress: false
 env:
-  BASE_SHA: e27f31b38309bd3927f5defdfe0abcc9a399cf9c
-  CANDIDATE_SHA: f4803d513c2973564163e2e45ee7cfb74c7c3ec5
+  BASE_SHA: 5aa755f1604a7675080fc0fbfa82cc779a6bb793
+  CANDIDATE_SHA: 633d5250f9958238793373713108dded0fe7ff5a
   PATCH_SHA256: eb8976860f09e5bfb2237deda9f9eb34f2ce923a143f6e7249e6031c44c8bd48
   GIT_TERMINAL_PROMPT: '0'
   GIT_HTTP_LOW_SPEED_LIMIT: '1'
@@ -57,17 +57,26 @@ jobs:
               sleep "$((10*n))"
             done
           done
-      - name: Run every raw lint on both trees; record every exit without masking candidate failures
+      - name: Run raw checks and repository precommit on both trees; record every exit
         run: |
           python3 -I - <<'PY'
           import os, subprocess, sys
           base = os.environ["BASE_SHA"]
-          names = ["platform", "swift-size", "deps", "libraries", "skin-coverage", "skin-branches", "native-ui", "screen-registrations"]
+          names = ["platform", "swift-size", "deps", "libraries", "skin-coverage", "skin-branches", "native-ui", "screen-registrations", "modal-progress"]
           checks = [("lint-" + n, ["python3", "-B", "tools/lint-" + n, "--ci"] + (["--base", base] if n in {"libraries", "native-ui"} else [])) for n in names]
           checks.append(("localization", ["python3", "-B", "tools/l10n", "gen", "--check", "--check-translations"]))
           checks.append(("layout-budgets", ["python3", "-B", "tools/loom/layout_gate.py", "--budgets", "--base", base]))
+          portable_present = [os.path.isfile(os.path.join(tree, "tools/lint-portable")) for tree in ("upstream-base", "candidate")]
+          if portable_present[0] != portable_present[1]:
+              raise RuntimeError("lint-portable presence differs between the two immutable revisions")
+          if portable_present[0]:
+              checks.append(("lint-portable", ["python3", "-B", "tools/lint-portable", "--ci"]))
+          checks.append(("tgprecommit", ["python3", "-B", "tools/tgprecommit", "--base", base]))
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-              print("### Raw checks (exit codes)\n| Check | Upstream base | Candidate |\n|---|---:|---:|", file=summary)
+              if not portable_present[0]:
+                  note = "lint-portable: not applicable; neither pinned pre-sync revision contains tools/lint-portable. Not counted as a pass."
+                  print(note, flush=True); print(note, file=summary)
+              print("### Raw and precommit checks (exit codes)\n| Check | Upstream base | Candidate |\n|---|---:|---:|", file=summary)
               bad = False
               for name, cmd in checks:
                   codes = []
@@ -152,7 +161,7 @@ jobs:
           def prepare(root, work, ref):
               ps = root / "packages/PlatformServices"
               tree = subprocess.check_output(["git","-C",str(root),"rev-parse",ref+":packages/PlatformServices"], text=True).strip()
-              if tree != "b1f079b14b39cff9992e3b1f23b8629ded0582ae": raise RuntimeError("real PlatformServices tree changed")
+              if tree != "7d8788daa1ada905051b1bf7868804a468eeaf20": raise RuntimeError("real PlatformServices tree changed")
               subprocess.run(["git","-C",str(root),"diff","--quiet",ref,"--","packages/PlatformServices"],check=True)
               if subprocess.check_output(["git","-C",str(root),"ls-files","--others","--exclude-standard","--","packages/PlatformServices"]): raise RuntimeError("unexpected inputs in the real PlatformServices checkout")
               raw_test = source_at(root, ref, TEST)
@@ -652,7 +661,7 @@ jobs:
         run: |
           cat > "$RUNNER_TEMP/stories-tests.py" <<'PY'
           from collections import Counter
-          import json, os, pathlib, re, subprocess, sys
+          import hashlib, json, os, pathlib, re, subprocess, sys
           scheme, mode = sys.argv[1:]
           package = scheme.removesuffix("Tests")
           target = pathlib.Path("packages") / package / "Tests" / scheme
@@ -708,6 +717,10 @@ jobs:
               expected = {m for f in files for m in re.findall(r"^\s*func\s+(test\w+)\s*\(\s*\)", f.read_text(), re.M)}
               want = focused_counts[scheme] if mode == "focused" else pinned[scheme]
               if len(expected) != want: errors.append(f"source roster {len(expected)} != pinned {want}")
+              roster_sha = hashlib.sha256(("\n".join(sorted(expected)) + "\n").encode()).hexdigest()
+              roster_pin = {"focused": "f358c388520f9b739f820aa417c00f2dc421d45f282487834e2ac3bb54414331",
+                            "full": "1bf712c434f0ab3ba0dc6f998b1859a88b2eeb28ec6a954b5acf5d0a89ca1ce1"}[mode]
+              if roster_sha != roster_pin: errors.append(f"verbatim named-source roster digest {roster_sha} != pinned {roster_pin}")
               passed = set()
               for ident, name, verdict in rows:
                   print(f"CASE {verdict}: {ident or name}")
@@ -720,7 +733,7 @@ jobs:
                   errors.append("xcresult summary did not pass or its total disagrees with named case executions")
               if summary.get("passedTests") != counts.get("Passed", 0) or any(summary.get(k, 0) for k in ("failedTests", "skippedTests", "expectedFailures")):
                   errors.append("xcresult summary disagrees or contains a non-pass")
-              if mode == "focused" and len(rows) != want: errors.append(f"focused selection executed {len(rows)} instead of {want}")
+              if len(rows) != want: errors.append(f"{mode} selection executed {len(rows)} instead of {want}")
           except Exception as failure:
               errors.append(str(failure))
           for error in errors: print(f"::error::{label}: {error}")
@@ -741,6 +754,12 @@ jobs:
         run: |
           set -euo pipefail
           python3 -I "$RUNNER_TEMP/stories-tests.py" StoriesUITests focused
+      - id: suites
+        name: Run every test in the affected real StoriesUITests workspace scheme
+        if: ${{ !cancelled() && steps.native.outcome == 'success' && steps.prepare.outcome == 'success' && steps.harness.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          python3 -I "$RUNNER_TEMP/stories-tests.py" StoriesUITests full
       - id: app
         name: Full unsigned Telegram Debug workspace build
         if: ${{ !cancelled() && steps.native.outcome == 'success' && steps.prepare.outcome == 'success' }}
@@ -751,12 +770,6 @@ jobs:
             MACOSX_DEPLOYMENT_TARGET=12.0 CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO build > "$RUNNER_TEMP/app.log" 2>&1 || ret=$?
           echo "Telegram Debug build exit=$ret"; tail -100 "$RUNNER_TEMP/app.log"; df -h .
           exit "$ret"
-      - id: suites
-        name: Run every test in the affected real StoriesUITests workspace scheme
-        if: ${{ !cancelled() && steps.native.outcome == 'success' && steps.prepare.outcome == 'success' && steps.harness.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          python3 -I "$RUNNER_TEMP/stories-tests.py" StoriesUITests full
       - id: revert
         name: Revert only the local Xcode 27 changes
         if: ${{ !cancelled() && (steps.compat.outcome == 'success' || steps.compat.outcome == 'failure') }}
@@ -789,7 +802,7 @@ jobs:
           python3 -I - <<'PY'
           import json, os, sys
           steps = json.loads(os.environ["PHASES"])
-          keys = "checkout toolchain smoke setup compat native prepare harness focused app suites revert clean tc".split()
+          keys = "checkout toolchain smoke setup compat native prepare harness focused suites app revert clean tc".split()
           outcomes = {k: steps.get(k, {}).get("outcome", "not-started") for k in keys}
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
               print("\n### macOS verification phases", file=f)
