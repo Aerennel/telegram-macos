@@ -1,0 +1,129 @@
+name: Loom baseline (fork only)
+"on":
+  push:
+    branches: [ci/loom-verify]
+permissions:
+  contents: read
+concurrency:
+  group: loom-fork-verification
+  cancel-in-progress: false
+env:
+  BASE_SHA: e75853025d5c58cdd32015eda8f0d1ccd1625baf
+  GIT_TERMINAL_PROMPT: "0"
+  GIT_HTTP_LOW_SPEED_LIMIT: "1"
+  GIT_HTTP_LOW_SPEED_TIME: "60"
+defaults:
+  run:
+    shell: bash
+jobs:
+  lint:
+    if: github.repository == 'Aerennel/telegram-macos' && github.event.repository.fork == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/telegram-macos
+          ref: ${{ env.BASE_SHA }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Fetch lint inputs
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$BASE_SHA"
+          git submodule update --init --depth 1 -- packages/Loom tools/agent-harness
+      - name: Run raw gates and keep each exit code
+        run: |
+          set -euo pipefail
+          bad=0
+          check() {
+            local rc=0
+            echo "::group::$*"
+            "$@" || rc=$?
+            echo "exit=$rc"
+            echo "::endgroup::"
+            if ((rc != 0)); then echo "::error::$* (exit $rc)"; bad=1; fi
+          }
+          for n in platform swift-size deps skin-coverage skin-branches screen-registrations; do
+            check python3 -B "tools/lint-$n" --ci
+          done
+          check python3 -B tools/lint-native-ui --ci --base "$BASE_SHA"
+          check python3 -B tools/lint-libraries --ci --base "$BASE_SHA"
+          check python3 -B tools/l10n gen --check --check-translations
+          exit "$bad"
+  debug:
+    if: github.repository == 'Aerennel/telegram-macos' && github.event.repository.fork == true
+    runs-on: xcode-27
+    timeout-minutes: 350
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+      CARGO_PROFILE_RELEASE_STRIP: "false"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/telegram-macos
+          ref: ${{ env.BASE_SHA }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify source, toolchain and dependencies
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$BASE_SHA"
+          git show -s --format='%H %cI %s' HEAD
+          sw_vers; uname -m; df -h .
+          test "$(uname -m)" = arm64
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version | tee "$RUNNER_TEMP/xcode-version.txt"
+          grep -Fx 'Xcode 27.1' "$RUNNER_TEMP/xcode-version.txt"
+          xcrun swift --version; rustup --version; cargo --version
+          for n in 1 2 3 4; do
+            if git submodule update --init --recursive --depth 1 --jobs 6; then break; fi
+            if [ "$n" = 4 ]; then exit 1; fi
+            sleep "$((10*n))"
+          done
+          git submodule status --recursive > "$RUNNER_TEMP/loom-pins.txt"
+          if grep -E '^[-+U]' "$RUNNER_TEMP/loom-pins.txt"; then exit 1; fi
+          brew install cmake ninja meson nasm yasm openssl@3 zlib autoconf libtool automake pkg-config
+          if ! xcodebuild -showComponent MetalToolchain 2>&1 | grep -F 'Status: installed'; then
+            xcodebuild -downloadComponent MetalToolchain
+            xcodebuild -showComponent MetalToolchain 2>&1 | grep -F 'Status: installed'
+          fi
+      - name: Apply documented Xcode 27 changes locally
+        id: compat
+        run: bash scripts/xcode27.sh apply
+      - name: Build native libraries
+        run: |
+          set -euo pipefail
+          if bash scripts/configure_frameworks.sh > "$RUNNER_TEMP/native.log" 2>&1; then
+            echo "configure_frameworks.sh: success"
+          else
+            rc=$?
+            tail -150 "$RUNNER_TEMP/native.log" >&2
+            exit "$rc"
+          fi
+          df -h .
+      - name: Build unsigned Telegram Debug workspace
+        run: |
+          set -euo pipefail
+          bash scripts/prepare-share-loom.sh
+          xcodebuild -quiet -workspace Telegram-Mac.xcworkspace -scheme Telegram \
+            -configuration Debug -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath "$PWD/.build/Debug" MACOSX_DEPLOYMENT_TARGET=12.0 \
+            CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO build
+          echo "Unsigned Telegram Debug build: success"
+      - name: Revert only Xcode 27 compatibility adjustments
+        if: always() && steps.compat.outcome == 'success'
+        run: bash scripts/xcode27.sh revert
+      - name: Check changed targets and app type-check smoke test
+        run: |
+          set -euo pipefail
+          git status --short --untracked-files=no
+          git diff --exit-code --ignore-submodules=dirty --stat HEAD
+          echo "Baseline equals HEAD: no candidate Swift changes are expected."
+          tools/tgcheck --changed --base "$BASE_SHA" --dd "$PWD/.build/Debug/Build"
+          tools/tgcheck --app --flavour debug --dd "$PWD/.build/Debug/Build"
+      - name: Record final disk state
+        if: always()
+        run: df -h .
