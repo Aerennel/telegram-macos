@@ -84,7 +84,17 @@ jobs:
             sleep "$((10*n))"
           done
           git submodule status --recursive > "$RUNNER_TEMP/loom-pins.txt"
-          if grep -E '^[-+U]' "$RUNNER_TEMP/loom-pins.txt"; then exit 1; fi
+          while IFS= read -r line; do
+            case "$line" in
+              ' '*) continue ;;
+              '-d53ebc8b1931d9f1541e43d59650776e4b766248 submodules/nova/tests/test262')
+                test "$(git -C submodules/nova config --blob HEAD:.gitmodules --get submodule.tests/test262.update)" = none ;;
+              '-5ef1e5723be95296f36afb0386676fed0205869c third-party/widget-sandbox/packages/ios/Sources/CQuickJS/quickjs/test262')
+                test "$(git -C third-party/widget-sandbox/packages/ios/Sources/CQuickJS/quickjs config --blob HEAD:.gitmodules --get submodule.test262.update)" = none ;;
+              *) printf 'Unexpected submodule status: %s\n' "$line" >&2; exit 1 ;;
+            esac
+            printf 'Explicitly optional at pinned revision: %s\n' "$line"
+          done < "$RUNNER_TEMP/loom-pins.txt"
           brew install cmake ninja meson nasm yasm openssl@3 zlib autoconf libtool automake pkg-config
           if ! xcodebuild -showComponent MetalToolchain 2>&1 | grep -F 'Status: installed'; then
             xcodebuild -downloadComponent MetalToolchain
