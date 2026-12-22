@@ -275,6 +275,322 @@ jobs:
         name: Apply only the tracked Xcode 27 compatibility recipe locally
         run: bash scripts/xcode27.sh apply
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+      - id: cachekey
+        name: Fingerprint the exact native inputs (fork cache only)
+        if: ${{ !cancelled() && steps.compat.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/loom-native-cache.py" <<'PY_CACHE'
+          """Private fork CI only. No fallback key, no app output, no credentials. Called with python3 -I."""
+          import hashlib, io, json, os, re, shutil, stat, struct, subprocess, sys, tarfile, tempfile
+          from pathlib import Path, PurePosixPath
+
+          MIB = 1024**2
+          LIMIT, SINGLE, EXTRA, FLOOR = 1536*MIB, 1280*MIB, 10*MIB, 8*1024*MIB
+          COUNT, MANIFEST = 18000, "LOOM-NATIVE-MANIFEST.json"
+          PREFIX = "aerennel-loom-native-v1-"
+          # In priority order. ALL other frameworks, generators and bindings are built normally.
+          # Only allow finished universal static archives, the upstream stamp, and headers used by sync-headers.sh.
+          # (real upstream names, project folder, exact allowed static outputs, complete exported header roots)
+          SLOTS = {
+              "webrtc": ("webrtc", ["webrtc/libmac_framework_objc_static.a"], ["src"]),
+              "ffmpeg": ("ffmpeg", ["ffmpeg/lib/lib"+s+".a" for s in ("avcodec","avdevice","avfilter","avformat","avutil","postproc","swresample","swscale")], ["ffmpeg/include"]),
+              "OpenSSL": ("openssl", ["openssl/lib/libcrypto.a","openssl/lib/libssl.a"], ["openssl/include"]),
+              "libopus": ("libopus", ["libopus/lib/libopus.a"], ["libopus/include","libopus/webrtc/third_party/opus/src/include"]),
+              "OpenH264": ("OpenH264", ["output/lib/libopenh264.a"], ["output/include"]),
+              "libvpx": ("libvpx", ["libvpx/lib/libvpx.a"], ["libvpx/include"]),
+              "dav1d": ("dav1d", ["dav1d/lib/libdav1d.a"], ["dav1d/include"]),
+          }
+          def need(test, why):
+              if not test: raise ValueError(why)
+          def digest(b): return hashlib.sha256(b).hexdigest()
+          def serial(obj): return json.dumps(obj,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode()
+          def cmd(*args): return subprocess.check_output(args,stderr=None).decode().strip()
+          def root(k): return "core-xprojects/"+SLOTS[k][0]+"/build"
+          def safepath(name):
+              parts = name.split("/")
+              return len(name) < 768 and all(p not in ("",".","..") and re.fullmatch(r"[A-Za-z0-9_+@.=-]+",p) and (not p.startswith(".") or p==".framework-stamp") for p in parts)
+          def owner(name):
+              if not isinstance(name,str) or not safepath(name): return None
+              for k,(_,libs,trees) in SLOTS.items():
+                  prefix=root(k)+"/"
+                  if not name.startswith(prefix): continue
+                  rel=name[len(prefix):]
+                  if rel==".framework-stamp" or rel in libs: return k
+                  if rel.endswith((".h",".inc")) and ".framework-stamp" not in rel and any(rel.startswith(t+"/") for t in trees): return k
+              return None
+
+          def pins(raw):
+              result=[]
+              for line in raw.splitlines():
+                  # --recursive includes branch descriptions; only the marker/path/commit are inputs.
+                  m=re.fullmatch(r"([ -])([0-9a-f]{40}) (.+?)(?: \([^\r\n]*\))?",line)
+                  need(m is not None, "malformed/already divergent recursive gitlink")
+                  state,sha,name=m.groups(); result.append([name,state,sha])
+              need(result and len({r[0] for r in result})==len(result),"missing or duplicate recursive pins")
+              return sorted(result)
+          def key_for(inputs): return PREFIX+digest(serial(inputs))
+          def fingerprint(temp):
+              # The source tree (not candidate HEAD alone) makes reuse possible across UI-only changes.
+              roots="submodules third-party core-xprojects scripts buildbox .gitmodules".split()
+              codegen="scripts/configure_frameworks.sh scripts/framework-inputs.sh scripts/sync-headers.sh scripts/prepare-telegram-api.py scripts/prepare-flat-serialization.py scripts/prepare-lean-sync-core.py scripts/flatc scripts/xcode27.sh scripts/rebuild".split()
+              tree={p:cmd("git","rev-parse","--verify","HEAD:"+p) for p in roots+codegen}
+              need(all(re.fullmatch(r"[0-9a-f]{40}",v) for v in tree.values()),"missing source tree or codegen blob")
+              validated=pins((temp/"loom-pins.txt").read_text())
+              actual=pins(subprocess.check_output(["git","submodule","status","--recursive"]).decode())
+              need(actual==validated,"recursive pins have changed since initialization")
+              probes={
+                  "macos":["sw_vers"], "arch":["uname","-m"], "xcode":["xcodebuild","-version"],
+                  "developer-path":["xcode-select","--print-path"], "sdk-path":["xcrun","--sdk","macosx","--show-sdk-path"], "make":["make","--version"],
+                  "sdk":["xcrun","--sdk","macosx","--show-sdk-version"], "sdk-build":["xcrun","--sdk","macosx","--show-sdk-build-version"],
+                  "clang":["xcrun","clang","--version"], "swift":["xcrun","swift","--version"],
+                  "rustc":["rustc","-vV"], "cargo":["cargo","--version"], "cmake":["cmake","--version"],
+                  "ninja":["ninja","--version"], "meson":["meson","--version"], "nasm":["nasm","-v"],
+                  "yasm":["yasm","--version"], "brew":["brew","--version"], "homebrew-formula-versions":["brew","list","--formula","--versions"],
+              }
+              inputs={"policy":digest(Path(__file__).read_bytes()),"repo":os.environ["GITHUB_REPOSITORY"],"repo-id":os.environ["GITHUB_REPOSITORY_ID"],
+                      "ref":os.environ["GITHUB_REF"],"trees":tree,"pins":validated,"tools":{k:cmd(*v) for k,v in probes.items()},
+                      "compat-native-diff":digest(subprocess.check_output(["git","diff","--binary","HEAD","--","core-xprojects","scripts","buildbox"])),
+                      # Include material ambient native/tool flags, specifically the pinned Opus/VPX overrides.
+                      # Values are hashed and unset is distinct from empty; do not persist a user's raw build flags.
+                      "flags":{k:(digest(os.environ[k].encode()) if k in os.environ else None) for k in (
+                          "ImageOS","ImageVersion","DEVELOPER_DIR","ARCHS","EXCLUDED_ARCHS","ONLY_ACTIVE_ARCH","VALID_ARCHS",
+                          "CC","CXX","CPP","AS","AR","LD","RANLIB","CC_FOR_BUILD","CFLAGS","CPPFLAGS","CXXFLAGS","LDFLAGS","ASFLAGS",
+                          "EXTRA_CFLAGS","EXTRA_CONFIGURE_ARGS","OTHER_CFLAGS","OTHER_CPLUSPLUSFLAGS","OTHER_LDFLAGS",
+                          "SDKROOT","MACOSX_DEPLOYMENT_TARGET","CMAKE_POLICY_VERSION_MINIMUM","CMAKE_OSX_ARCHITECTURES",
+                          "CMAKE_OSX_DEPLOYMENT_TARGET","CMAKE_TOOLCHAIN_FILE","CMAKE_PREFIX_PATH","PKG_CONFIG","PKG_CONFIG_PATH",
+                          "PKG_CONFIG_LIBDIR","CPATH","C_INCLUDE_PATH","CPLUS_INCLUDE_PATH","LIBRARY_PATH","MAKEFLAGS","PATH",
+                          "SOURCE_DATE_EPOCH","ZERO_AR_DATE","LANG","LC_ALL","CARGO_PROFILE_RELEASE_STRIP")},
+                      "python":sys.version}
+              inputs["tools"]["homebrew-formula-versions"]=sorted(inputs["tools"]["homebrew-formula-versions"].splitlines())
+              need(inputs["repo"]=="Aerennel/telegram-macos" and inputs["ref"]=="refs/heads/ci/loom-verify" and os.environ["GITHUB_EVENT_NAME"]=="push","untrusted cache scope")
+              k=key_for(inputs)
+              (temp/"loom-native-inputs.json").write_bytes(serial(inputs))
+              print("Native fingerprint",k,"| recursive gitlinks",len(actual),"| source/codegen",tree,"| Xcode/SDK",inputs["tools"]["xcode"],inputs["tools"]["sdk-build"])
+              print("Digest groups:",{n:digest(serial(v)) for n,v in inputs.items()})
+              return k
+
+          def requirements(k):
+              # Use upstream's real required outputs rather than a second, looser success criterion.
+              s=cmd("bash","-c",'source scripts/framework-inputs.sh; framework_required_outputs "$PWD" "$1"',"_",k)
+              out={Path(p).relative_to(Path.cwd()).as_posix() for p in s.splitlines()}
+              need(out and all(owner(p)==k for p in out),"upstream required outputs exceed policy for "+k)
+              return out|{root(k)+"/.framework-stamp"}
+          def not_tracked(k):
+              base=Path(root(k))
+              need(base.parent.is_dir() and base.parent.resolve()==Path.cwd()/base.parent, "noncanonical project root")
+              need(not subprocess.check_output(["git","ls-files","-z","--",root(k)]),"cache target contains tracked files")
+          def lib_magic(f):
+              # Static archives only, including each slice of a universal Mach-O. No dylibs/executables.
+              lead=f.read(8)
+              if lead==b"!<arch>\n": return False   # this profile always expects universal arm64 + x86_64.
+              mag=lead[:4]; formats={b"\xca\xfe\xba\xbe":(">","IIIII"),b"\xca\xfe\xba\xbf":(">","IIQQII"),
+                                    b"\xbe\xba\xfe\xca":("<","IIIII"),b"\xbf\xba\xfe\xca":("<","IIQQII")}
+              if mag not in formats or len(lead)!=8: return False
+              endian,fmt=formats[mag]; n=struct.unpack(endian+"I",lead[4:])[0]
+              if n!=2:return False
+              width=struct.calcsize(endian+fmt); raw=f.read(width*n)
+              if len(raw)!=width*n:return False
+              arch=set(); ranges=[]
+              for i in range(n):
+                  cpu,_,offset,size,*_=struct.unpack_from(endian+fmt,raw,i*width)
+                  if offset<8+width*n or size<8:return False
+                  arch.add(cpu); ranges.append((offset,size))
+              if arch!={0x0100000c,0x01000007}:return False
+              a,b=sorted(ranges); f.seek(0,2); fsize=f.tell()
+              if a[0]+a[1]>b[0] or b[0]+b[1]>fsize:return False
+              for offset,_ in ranges:
+                  f.seek(offset)
+                  if f.read(8)!=b"!<arch>\n":return False
+              return True
+          def content_kind(path,p):
+              with p.open("rb") as f:
+                  if path.endswith(".a"): need(lib_magic(f),"not a universal static archive: "+path)
+                  else:
+                      prefix=f.read(4096)
+                      need((prefix or path.endswith((".h",".inc"))) and b"\0" not in prefix, "nontext generated header/stamp: "+path)
+          def filehash(f):
+              h=hashlib.sha256()
+              for b in iter(lambda:f.read(MIB),b""): h.update(b)
+              return h.hexdigest()
+          def files_for(k):
+              not_tracked(k)
+              base=Path(root(k)); _,libs,trees=SLOTS[k]
+              need(base.is_dir() and not base.is_symlink(),"no generated directory: "+k)
+              names={str(base/".framework-stamp")}
+              for d in {str(PurePosixPath(f).parent) for f in libs}:
+                  output=base/d
+                  actual={str(p.relative_to(base)) for p in output.glob("*.a")}
+                  need(actual and actual<=set(libs),"missing or unexpected static archive: "+k); names.update(str(base/p) for p in actual)
+              for h in trees:
+                  prefix=base/h
+                  need(prefix.is_dir() and not prefix.is_symlink(),"missing/symlinked header root: "+h)
+                  for directory,dirs,files in os.walk(prefix,followlinks=False):
+                      # Never follow symlinks or include hidden trees, work products, programs or source files.
+                      # Refuse the whole group if exported headers depend on directory links.
+                      need(not any((Path(directory)/d).is_symlink() for d in dirs),"symlinked header directory: "+h)
+                      dirs[:]=[d for d in dirs if not d.startswith(".")]
+                      names.update(str(Path(directory)/p) for p in files if p.endswith((".h",".inc")))
+              required=requirements(k)
+              need(required<=names,"incomplete required outputs: "+k)
+              for name in sorted(names):
+                  p=Path(name)
+                  need(owner(name)==k and p.resolve()==Path.cwd()/p and stat.S_ISREG(p.lstat().st_mode),"nonregular or unapproved generated file: "+name)
+                  size=p.stat().st_size
+                  need(0<=size<=SINGLE and (size or (name not in required and name.endswith((".h",".inc")))),"unsupported empty or oversized file: "+name)
+                  if name.endswith(".framework-stamp"): need(size<=65536,"oversized stamp")
+                  yield name,size
+          def pack(out,key):
+              need(not os.path.lexists(out),"temporary archive already exists")
+              need(shutil.disk_usage(out.parent).free>=FLOOR+2*(LIMIT+EXTRA+32*MIB),"space reserve: not packing")
+              rows={}; groups=[]; total=0
+              for k in SLOTS:
+                  try:
+                      files=list(files_for(k)); size=sum(n for _,n in files)
+                      need(total+size<=LIMIT and len(rows)+len(files)<=COUNT,"bounded cache budget")
+                      group={}
+                      for name,n in files:
+                          p=Path(name); content_kind(name,p)
+                          with p.open("rb") as f: group[name]=[n,filehash(f)]
+                      rows.update(group); groups.append(k); total+=size
+                  except (OSError,ValueError,subprocess.CalledProcessError) as e:
+                      print("Not caching",k,":",e)
+              need(groups,"no complete eligible library groups")
+              bits=serial({"schema":1,"key":key,"groups":groups,"files":rows})
+              need(len(bits)<=EXTRA,"manifest too large")
+              def put(t,n,f,size):
+                  m=tarfile.TarInfo(n);m.size=size;m.mode=0o644;m.uid=m.gid=m.mtime=0
+                  t.addfile(m,f)
+              # PAX only to encode long legitimate header paths. No source owner/mode/timestamps, and never tar.add a directory.
+              with tarfile.open(out,"x:",format=tarfile.PAX_FORMAT) as t:
+                  put(t,MANIFEST,io.BytesIO(bits),len(bits))
+                  for name,(size,_) in sorted(rows.items()):
+                      with open(name,"rb") as f:put(t,name,f,size)
+              need(out.stat().st_size<=LIMIT+EXTRA+32*MIB,"tar size exceeded budget")
+              print("Packed complete groups:",groups,"| files:",len(rows),"| payload bytes:",total,"| archive bytes:",out.stat().st_size)
+          def unique(pairs):
+              result={}
+              for k,v in pairs:
+                  need(k not in result,"duplicate JSON key"); result[k]=v
+              return result
+          def ordinary(m):
+              return (m is not None and m.type==tarfile.REGTYPE and m.mode==0o644 and not m.linkname
+                      and m.uid==0 and m.gid==0 and m.mtime==0 and not m.uname and not m.gname
+                      and set(m.pax_headers)<={"path"} and m.pax_headers.get("path",m.name)==m.name)
+          def read_manifest(t,key):
+              first=t.next()
+              need(ordinary(first) and first.name==MANIFEST and not first.pax_headers and 0<first.size<=EXTRA,"invalid cache manifest")
+              raw=t.extractfile(first).read();m=json.loads(raw,object_pairs_hook=unique)
+              need(raw==serial(m) and set(m)=={"schema","key","groups","files"} and type(m["schema"]) is int and m["schema"]==1 and m["key"]==key,"wrong cache key / layout")
+              gs=m["groups"];rows=m["files"]
+              need(isinstance(gs,list) and gs and len(gs)==len(set(gs)) and set(gs)<=SLOTS.keys(),"invalid group set")
+              need(isinstance(rows,dict) and 0<len(rows)<=COUNT and len({p.casefold() for p in rows})==len(rows),"invalid file count / names")
+              for p,r in rows.items():
+                  need(owner(p) in gs and isinstance(r,list) and len(r)==2 and type(r[0]) is int and 0<=r[0]<=SINGLE and (r[0] or p.endswith((".h",".inc"))) and isinstance(r[1],str) and re.fullmatch(r"[0-9a-f]{64}",r[1]),"unexpected manifest member")
+                  if p.endswith("/.framework-stamp"):need(0<r[0]<=65536,"oversized or empty upstream stamp")
+              need(sum(r[0] for r in rows.values())<=LIMIT,"invalid payload size")
+              for k in gs:
+                  required=requirements(k);need(required<=rows.keys() and all(rows[p][0]>0 for p in required),"omitted or empty required output for "+k)
+              return gs,rows
+          def accept_header(item,rows,seen):
+              p=item.name
+              need(ordinary(item) and p in rows and p not in seen and item.size==rows[p][0],"unexpected tar member")
+              seen.add(p)
+          def validate(t,key):
+              gs,rows=read_manifest(t,key);seen=set()
+              while (item:=t.next()) is not None:
+                  accept_header(item,rows,seen)
+                  need(filehash(t.extractfile(item))==rows[item.name][1],"cached byte checksum mismatch: "+item.name)
+              need(seen==rows.keys(),"cache missing declared entries")
+              return gs,rows
+          def restore(out,key):
+              # One no-follow read-only descriptor across both passes; never reopen data by its pathname.
+              with os.fdopen(os.open(out,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),"rb") as stream:
+                  meta=os.fstat(stream.fileno())
+                  need(stat.S_ISREG(meta.st_mode) and meta.st_size<=LIMIT+EXTRA+32*MIB,"invalid archive file/size")
+                  with tarfile.open(fileobj=stream,mode="r:") as t:groups,rows=validate(t,key)
+                  needed=sum(v[0] for v in rows.values())
+                  need(shutil.disk_usage(Path.cwd()).free>=FLOOR+needed,"space reserve: cannot restore")
+                  for k in groups:
+                      not_tracked(k);need(not os.path.lexists(root(k)),"refusing to overlay a build directory")
+                  # No tar.extract/extractall: after verification, recheck every header BEFORE constructing any output path.
+                  with tempfile.TemporaryDirectory(prefix=".loom-native-stage-",dir=Path.cwd()) as temp:
+                      stage=Path(temp);moved=[];seen=set()
+                      try:
+                          stream.seek(0)
+                          with tarfile.open(fileobj=stream,mode="r:") as t:
+                              need(read_manifest(t,key)==(groups,rows),"archive manifest changed after verification")
+                              while (item:=t.next()) is not None:
+                                  accept_header(item,rows,seen)
+                                  p=stage/item.name;p.parent.mkdir(parents=True,exist_ok=True)
+                                  with p.open("xb") as dest:shutil.copyfileobj(t.extractfile(item),dest,MIB)
+                                  p.chmod(0o644);content_kind(item.name,p)
+                                  with p.open("rb") as staged:need(filehash(staged)==rows[item.name][1],"staged byte checksum mismatch")
+                              need(seen==rows.keys(),"cache changed/missing members during staging")
+                          for k in groups:
+                              dest=Path(root(k));need(not os.path.lexists(dest),"destination changed")
+                              (stage/dest).rename(dest);moved.append(dest)
+                      except BaseException:
+                          for dest in reversed(moved): dest.rename(stage/dest)
+                          raise
+              print("Restored complete native groups:",groups,"|",len(rows),"files /",needed,"bytes. Upstream configure still runs.")
+          def main(mode):
+              t=Path(os.environ["RUNNER_TEMP"]);cache=t/"loom-verified-native-v1";cache.mkdir(exist_ok=True)
+              need(cache.resolve()==t.resolve()/"loom-verified-native-v1" and not cache.is_symlink(),"untrusted staging directory")
+              out=cache/"native.tar"
+              def result(s):
+                  with open(os.environ["GITHUB_OUTPUT"],"a") as f:print(s,file=f)
+              if mode=="fingerprint":
+                  result("key="+fingerprint(t))
+                  space=shutil.disk_usage(cache).free>=FLOOR+2*(LIMIT+EXTRA+32*MIB)
+                  result("space="+("true" if space else "false"));print("Cache staging space available:",space);return
+              key=os.environ["NATIVE_KEY"];need(re.fullmatch(PREFIX+"[0-9a-f]{64}",key),"invalid key")
+              if mode=="restore":restore(out,key)
+              elif mode=="pack":
+                  pack(out,key)
+                  with tarfile.open(out,"r:") as tar:validate(tar,key)  # attest before save
+                  result("packed=true")
+              else: raise ValueError("unknown mode")
+          if __name__=="__main__":
+              try:main(sys.argv[1])
+              except (OSError,ValueError,TypeError,tarfile.TarError,subprocess.SubprocessError) as e:
+                  print("::warning::Native optimization rejected:",str(e).replace("\n"," ")[:1000],"; no unverified output will be used.")
+                  sys.exit(1)
+          PY_CACHE
+          if ! python3 -I "$RUNNER_TEMP/loom-native-cache.py" fingerprint; then
+            echo "::warning::Could not establish an exact cache key; running native build cold."
+          fi
+      - id: cacherestore
+        name: Restore only the exact fork native key into private temporary staging
+        continue-on-error: true # optional GitHub cache transport only; never the verifier or native/test/lint steps
+        if: ${{ !cancelled() && steps.cachekey.outputs.key != '' && steps.cachekey.outputs.space == 'true' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # pinned upstream v6.1.0, Node 24
+        with:
+          path: ${{ runner.temp }}/loom-verified-native-v1/native.tar
+          key: ${{ steps.cachekey.outputs.key }}
+      - id: cacheapply
+        name: Validate every cached byte, or do the original cold build
+        if: ${{ !cancelled() && steps.compat.outcome == 'success' }}
+        env:
+          NATIVE_KEY: ${{ steps.cachekey.outputs.key }}
+          HIT: ${{ steps.cacherestore.outputs.cache-hit }}
+          MATCHED: ${{ steps.cacherestore.outputs.cache-matched-key }}
+          TRANSPORT: ${{ steps.cacherestore.outcome }}
+        run: |
+          set -euo pipefail
+          if test "$TRANSPORT" = success && test -n "$NATIVE_KEY" && test "$HIT" = true && test "$MATCHED" = "$NATIVE_KEY"; then
+            if ! python3 -I "$RUNNER_TEMP/loom-native-cache.py" restore; then
+              echo "::warning::Rejected cache. Confirming no partial restoration remains before a cold build."
+              for lib in webrtc ffmpeg openssl libopus OpenH264 libvpx dav1d; do
+                path="core-xprojects/$lib/build"
+                if test -e "$path" || test -L "$path"; then echo "::error::Not running native configure on a potentially partial restore: $path"; exit 1; fi
+              done
+            fi
+          else
+            echo "No exact cache hit; cold build. Prefix/other matches cannot be consumed."
+          fi
+          rm -f -- "$RUNNER_TEMP/loom-verified-native-v1/native.tar"
+          df -h .
       - id: native
         name: Build every prerequisite native framework
         run: |
@@ -284,7 +600,48 @@ jobs:
           echo "configure_frameworks exit=$ret"; tail -100 "$RUNNER_TEMP/native.log"
           if test -f "$BUILD_TIMING_LOG"; then cat "$BUILD_TIMING_LOG"; fi
           df -h .; exit "$ret"
-        if: ${{ !cancelled() && steps.compat.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.compat.outcome == 'success' && steps.cacheapply.outcome == 'success' }}
+      - id: cachepack
+        name: Bound and re-verify only finished native libraries after real configure succeeds
+        if: ${{ !cancelled() && steps.native.outcome == 'success' && steps.cachekey.outputs.key != '' && steps.cacherestore.outputs.cache-hit != 'true' }}
+        env:
+          NATIVE_KEY: ${{ steps.cachekey.outputs.key }}
+        run: |
+          set -euo pipefail
+          if ! python3 -I "$RUNNER_TEMP/loom-native-cache.py" pack; then
+            echo "::warning::No reusable native archive was saved; all required checks still run."
+            rm -f -- "$RUNNER_TEMP/loom-verified-native-v1/native.tar"
+          fi
+      - id: cachesave
+        name: Save only the manifest-verified native tar to this fork's GitHub Actions cache
+        continue-on-error: true # optional transport/quota only; native build has already succeeded
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/ci/loom-verify' && github.repository == 'Aerennel/telegram-macos' && steps.cacherestore.outputs.cache-hit != 'true' && steps.cachepack.outputs.packed == 'true' && steps.native.outcome == 'success' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # same upstream pin; no post-job cache, no broad fallback
+        with:
+          path: ${{ runner.temp }}/loom-verified-native-v1/native.tar
+          key: ${{ steps.cachekey.outputs.key }}
+      - id: cachecleanup
+        name: Release transient archive space before the full app and test suites
+        if: ${{ always() }}
+        env:
+          NATIVE_KEY: ${{ steps.cachekey.outputs.key }}
+          HIT: ${{ steps.cacherestore.outputs.cache-hit }}
+          MATCHED: ${{ steps.cacherestore.outputs.cache-matched-key }}
+          PACKED: ${{ steps.cachepack.outputs.packed }}
+          RESTORE_OUTCOME: ${{ steps.cacherestore.outcome }}
+          SAVE_OUTCOME: ${{ steps.cachesave.outcome }}
+        run: |
+          set -euo pipefail
+          rm -f -- "$RUNNER_TEMP/loom-verified-native-v1/native.tar"
+          {
+            echo '### Native library cache (optional; all original quality checks still apply)'
+            echo "Fingerprint: \`$NATIVE_KEY\`; restore transport: $RESTORE_OUTCOME; exact service hit: \`$HIT\`; matched key: \`$MATCHED\`; packed: \`$PACKED\`; save step: \`$SAVE_OUTCOME\`."
+            if test -f "$RUNNER_TEMP/native.log"; then
+              echo "Upstream configure actually reported these warm libraries:"
+              grep -E '^framework-stamp: [A-Za-z0-9-]+ is up to date, skipping xcodebuild$' "$RUNNER_TEMP/native.log" || echo '(none)'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          df -h .
       - id: prepare
         name: Prepare generated shared Loom sources for the workspace
         run: bash scripts/prepare-share-loom.sh
