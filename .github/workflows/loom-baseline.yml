@@ -1,17 +1,20 @@
-name: Loom baseline (fork only)
-"on":
+name: Stories venue regression verification (fork only)
+'on':
   push:
-    branches: [ci/loom-verify]
+    branches:
+      - ci/loom-verify
 permissions:
   contents: read
 concurrency:
   group: loom-fork-verification
   cancel-in-progress: false
 env:
-  BASE_SHA: e75853025d5c58cdd32015eda8f0d1ccd1625baf
-  GIT_TERMINAL_PROMPT: "0"
-  GIT_HTTP_LOW_SPEED_LIMIT: "1"
-  GIT_HTTP_LOW_SPEED_TIME: "60"
+  BASE_SHA: e27f31b38309bd3927f5defdfe0abcc9a399cf9c
+  CANDIDATE_SHA: f4803d513c2973564163e2e45ee7cfb74c7c3ec5
+  PATCH_SHA256: eb8976860f09e5bfb2237deda9f9eb34f2ce923a143f6e7249e6031c44c8bd48
+  GIT_TERMINAL_PROMPT: '0'
+  GIT_HTTP_LOW_SPEED_LIMIT: '1'
+  GIT_HTTP_LOW_SPEED_TIME: '60'
 defaults:
   run:
     shell: bash
@@ -19,68 +22,233 @@ jobs:
   lint:
     if: github.repository == 'Aerennel/telegram-macos' && github.event.repository.fork == true
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Checkout the candidate (read-only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Aerennel/telegram-macos
+          ref: ${{ env.CANDIDATE_SHA }}
+          path: candidate
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Checkout the independent upstream reference (read-only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: TelegramMessenger/telegram-macos
           ref: ${{ env.BASE_SHA }}
+          path: upstream-base
           fetch-depth: 1
           persist-credentials: false
-      - name: Fetch lint inputs
+      - name: Verify the two source revisions and initialize pinned lint inputs
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$BASE_SHA"
-          git submodule update --init --depth 1 -- packages/Loom tools/agent-harness
-      - name: Run raw gates and keep each exit code
-        run: |
-          set -euo pipefail
-          bad=0
-          check() {
-            local rc=0
-            echo "::group::$*"
-            "$@" || rc=$?
-            echo "exit=$rc"
-            echo "::endgroup::"
-            if ((rc != 0)); then echo "::error::$* (exit $rc)"; bad=1; fi
-          }
-          for n in platform swift-size deps skin-coverage skin-branches screen-registrations; do
-            check python3 -B "tools/lint-$n" --ci
+          test "$(git -C upstream-base rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C candidate rev-list --parents -n1 HEAD)" = "$CANDIDATE_SHA $BASE_SHA"
+          actual="$(git -C candidate diff --no-ext-diff --full-index --binary "$BASE_SHA" "$CANDIDATE_SHA" | sha256sum | cut -d' ' -f1)"
+          test "$actual" = "$PATCH_SHA256"
+          git -C candidate diff --check "$BASE_SHA" HEAD
+          git -C candidate diff --name-status "$BASE_SHA" HEAD
+          for dir in upstream-base candidate; do
+            git -C "$dir" update-ref refs/remotes/origin/loom "$BASE_SHA"
+            for n in 1 2 3 4; do
+              if git -C "$dir" submodule update --init --depth 1 -- packages/Loom tools/agent-harness; then break; fi
+              test "$n" != 4 || exit 1
+              sleep "$((10*n))"
+            done
           done
-          check python3 -B tools/lint-native-ui --ci --base "$BASE_SHA"
-          check python3 -B tools/lint-libraries --ci --base "$BASE_SHA"
-          check python3 -B tools/l10n gen --check --check-translations
-          exit "$bad"
-  debug:
+      - name: Run every raw lint on both trees; record every exit without masking candidate failures
+        run: |
+          python3 -I - <<'PY'
+          import os, subprocess, sys
+          base = os.environ["BASE_SHA"]
+          names = ["platform", "swift-size", "deps", "libraries", "skin-coverage", "skin-branches", "native-ui", "screen-registrations"]
+          checks = [("lint-" + n, ["python3", "-B", "tools/lint-" + n, "--ci"] + (["--base", base] if n in {"libraries", "native-ui"} else [])) for n in names]
+          checks.append(("localization", ["python3", "-B", "tools/l10n", "gen", "--check", "--check-translations"]))
+          checks.append(("layout-budgets", ["python3", "-B", "tools/loom/layout_gate.py", "--budgets", "--base", base]))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print("### Raw checks (exit codes)\n| Check | Upstream base | Candidate |\n|---|---:|---:|", file=summary)
+              bad = False
+              for name, cmd in checks:
+                  codes = []
+                  for tree in ["upstream-base", "candidate"]:
+                      print(f"::group::{tree}: {' '.join(cmd)}", flush=True)
+                      code = subprocess.run(cmd, cwd=tree).returncode
+                      print(f"exit={code}\n::endgroup::", flush=True)
+                      codes.append(code)
+                  print(f"| {name} | {codes[0]} | {codes[1]} |", file=summary, flush=True)
+                  bad |= codes[1] != 0
+              sys.exit(int(bad))
+          PY
+  mac:
     if: github.repository == 'Aerennel/telegram-macos' && github.event.repository.fork == true
     runs-on: xcode-27
-    timeout-minutes: 350
+    timeout-minutes: 360
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
-      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
-      CARGO_PROFILE_RELEASE_STRIP: "false"
-      HOMEBREW_NO_AUTO_UPDATE: "1"
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+      CARGO_PROFILE_RELEASE_STRIP: 'false'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - id: checkout
+        name: Checkout the same immutable candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: TelegramMessenger/telegram-macos
-          ref: ${{ env.BASE_SHA }}
-          fetch-depth: 1
+          repository: Aerennel/telegram-macos
+          ref: ${{ env.CANDIDATE_SHA }}
+          fetch-depth: 2
           persist-credentials: false
-      - name: Verify source, toolchain and dependencies
+      - id: toolchain
+        name: Verify exact candidate, its sole parent, patch and Apple Silicon Xcode 27.1
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$BASE_SHA"
-          git show -s --format='%H %cI %s' HEAD
+          test "$(git rev-list --parents -n1 HEAD)" = "$CANDIDATE_SHA $BASE_SHA"
+          actual="$(git diff --no-ext-diff --full-index --binary "$BASE_SHA" "$CANDIDATE_SHA" | shasum -a 256 | cut -d' ' -f1)"
+          test "$actual" = "$PATCH_SHA256"
+          git update-ref refs/remotes/origin/loom "$BASE_SHA"
+          git show -s --format='%H %cI %s'; git diff --name-status "$BASE_SHA" HEAD
           sw_vers; uname -m; df -h .
           test "$(uname -m)" = arm64
           test -d "$DEVELOPER_DIR"
           xcodebuild -version | tee "$RUNNER_TEMP/xcode-version.txt"
           grep -Fx 'Xcode 27.1' "$RUNNER_TEMP/xcode-version.txt"
           xcrun swift --version; rustup --version; cargo --version
+          echo "DD=$RUNNER_TEMP/loom-dd" >> "$GITHUB_ENV"
+      - id: smoke
+        name: Supplemental Apple-native XCTest and negative controls before building heavy dependencies
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          from pathlib import Path
+          import hashlib, json, os, platform, re, subprocess, sys, tempfile
+          import xml.etree.ElementTree as ET
+
+          NAMES = {"testCoincidentCoordinatesIgnoreAltitude", "testAntimeridianDistanceMatchesCoreLocation", "testUnsuccessfulResultsHaveNoDistance"}
+          PROD = "packages/StoriesUI/Sources/StoriesUI/StoryFoundListController.swift"
+          TEST = "packages/StoriesUI/Tests/StoriesUITests/StoryVenueDistanceTests.swift"
+          HOOKS = "packages/FeatureNavigation/Sources/FeatureNavigation/FeatureNavigationHooks.swift"
+
+          def sha(blob):
+              return hashlib.sha256(blob).hexdigest()
+
+          def source_at(root, ref, path):
+              checked = subprocess.check_output(["git", "-C", str(root), "show", f"{ref}:{path}"])
+              if (root/path).read_bytes() != checked:
+                  raise RuntimeError(f"Working source differs from pinned {ref}: {path}")
+              return checked
+
+          def project_slice(raw, prefix, digest):
+              marker = b"\n" + prefix.encode()
+              if raw.count(marker) != 1: raise RuntimeError("declaration is not uniquely identified")
+              lo = raw.index(marker) + 1
+              hi = raw.index(b"\n}\n", lo) + 3
+              part = raw[lo:hi]
+              if sha(part) != digest: raise RuntimeError("verbatim declaration hash changed: " + prefix)
+              print(f"Verbatim lines {raw[:lo].count(bytes([10]))+1}-{raw[:hi].count(bytes([10]))}: SHA256 {digest}\n" + part.decode(), flush=True)
+              return part
+
+          def prepare(root, work, ref):
+              ps = root / "packages/PlatformServices"
+              tree = subprocess.check_output(["git","-C",str(root),"rev-parse",ref+":packages/PlatformServices"], text=True).strip()
+              if tree != "b1f079b14b39cff9992e3b1f23b8629ded0582ae": raise RuntimeError("real PlatformServices tree changed")
+              subprocess.run(["git","-C",str(root),"diff","--quiet",ref,"--","packages/PlatformServices"],check=True)
+              if subprocess.check_output(["git","-C",str(root),"ls-files","--others","--exclude-standard","--","packages/PlatformServices"]): raise RuntimeError("unexpected inputs in the real PlatformServices checkout")
+              raw_test = source_at(root, ref, TEST)
+              raw_prod = source_at(root, ref, PROD)
+              if sha(raw_test) != "db2a6dde013c1861f06b0eb2b32a79841d347579dc49669826fe937fa535b034": raise RuntimeError("unexpected test bytes")
+              if sha(raw_prod) != "1bc33b22272f9a536bcc0460e8f82269d4abf212f698db1b045bd7533d8c712c": raise RuntimeError("unexpected Story source bytes")
+              if raw_prod.count(b"if let distance = storyVenueDistance(from: result, to: place)") != 1: raise RuntimeError("the real callback does not use this test seam exactly once")
+              helper = project_slice(raw_prod, "func storyVenueDistance(", "e62a2633cdbc02effd69e9cbb3e6b893425c89f493dfc81848bc0fb75eb3eed7")
+              enum = project_slice(source_at(root,ref,HOOKS), "public enum UserLocationRequestResult {", "138457c785d3d6117ba11da1671829cb81e3849bbf5797b779c6b8924a57c09f")
+              if any((root/p).is_symlink() for p in (PROD,TEST,HOOKS)): raise RuntimeError("unexpected source symlink")
+              for folder in ("Sources/FeatureNavigation","Sources/StoriesUI","Tests/StoriesUITests"): (work/folder).mkdir(parents=True)
+              manifest = """// swift-tools-version: 5.9
+          import PackageDescription
+          let package = Package(name: "IsolatedStoriesVenue", platforms: [.macOS(.v12)], dependencies: [
+              .package(name: "RealPlatformServices", path: %s)
+          ], targets: [
+              .target(name: "FeatureNavigation", dependencies: [.product(name: "PlatformServices", package: "RealPlatformServices")]),
+              .target(name: "StoriesUI", dependencies: ["FeatureNavigation"]),
+              .testTarget(name: "StoriesUITests", dependencies: ["FeatureNavigation", "StoriesUI"])
+          ])
+          """ % json.dumps(str(ps))
+              (work/"Package.swift").write_text(manifest)
+              (work/"Sources/FeatureNavigation/UserLocationRequestResult.swift").write_bytes(b"import PlatformServices\n" + enum)
+              (work/"Tests/StoriesUITests/StoryVenueDistanceTests.swift").write_bytes(raw_test)
+              source = work/"Sources/StoriesUI/StoryVenueDistance.swift"
+              original = b"import CoreLocation\nimport FeatureNavigation\n" + helper
+              source.write_bytes(original)
+              print(f"Real PlatformServices tree {tree}; untouched test SHA256 {sha(raw_test)}", flush=True)
+              return source, original
+
+          def verify_junit(xml, wanted, red, code):
+              cases = ET.parse(xml).getroot().findall(".//testcase")
+              observed = {}
+              for case in cases:
+                  if case.get("classname", "").split(".")[-1] != "StoryVenueDistanceTests": raise RuntimeError("unexpected XCTest class in the isolated report")
+                  name = re.findall(r"\b(test\w+)", case.get("name",""))
+                  if len(name) != 1 or name[0] in observed: raise RuntimeError("ambiguous or duplicate test: " + str(case.attrib))
+                  state = "skipped" if case.find("skipped") is not None else "error" if case.find("error") is not None else "failed" if case.find("failure") is not None else "passed"
+                  observed[name[0]] = state
+              expected = {key: ("failed" if red else "passed") for key in wanted}
+              if (code != 0) != red or observed != expected: raise RuntimeError(f"exit={code}; observed={observed}; expected={expected}")
+              return observed
+
+          def main():
+              if platform.system() != "Darwin" or platform.machine() != "arm64": raise RuntimeError("this check requires genuine Apple Silicon macOS and CoreLocation")
+              work = Path(tempfile.mkdtemp(prefix="isolated-venue-", dir=os.environ["RUNNER_TEMP"]))
+              root = Path.cwd(); source, original = prepare(root, work, os.environ["CANDIDATE_SHA"])
+              summary = Path(os.environ["GITHUB_STEP_SUMMARY"])
+              def run(label, conf, only=None, red=False):
+                  cmd = ["xcrun", "swift", "test", "--package-path", str(work), "--build-system", "native", "--jobs", "2",
+                         "-c", conf, "--enable-xctest", "--disable-swift-testing", "--parallel", "--num-workers", "1",
+                         "--xunit-output", str(work/(label+".xml"))]
+                  if only: cmd += ["--filter","StoryVenueDistanceTests/"+only]
+                  print("RUN", *cmd, flush=True)
+                  log = work/(label+".log")
+                  with log.open("wb") as stream: rc = subprocess.run(cmd, stdout=stream, stderr=subprocess.STDOUT).returncode
+                  print("SwiftPM exit =", rc, flush=True)
+                  try:
+                      observed = verify_junit(work/(label+".xml"), {only} if only else NAMES, red, rc)
+                  except Exception as error:
+                      print("\n".join(log.read_text(errors="replace").splitlines()[-65:]), flush=True)
+                      print(f"::error::{label}: {error}")
+                      with summary.open("a") as f: print(f"- {label}: unverified/failed (SwiftPM exit {rc}); {error}", file=f)
+                      return False
+                  for name,state in observed.items(): print(f"CASE {name}: {state}" + (" (intentional negative control)" if red else ""))
+                  with summary.open("a") as f: print(f"- {label}: {len(observed)} registered; SwiftPM exit {rc}; " + ("expected assertion failure observed" if red else "all passed on Apple CoreLocation (isolated)"), file=f)
+                  return True
+              with summary.open("a") as f:
+                  print("### Supplemental Apple-native smoke (projected declarations, real PlatformServices and CoreLocation; not the full workspace)", file=f)
+              if not run("real-debug", "debug"): return 1
+              old_return = b"return venue.distance(from: CLLocation(latitude: location.latitude, longitude: location.longitude))"
+              old_guard = b"guard case let .success(location) = result else { return nil }"
+              controls = [
+                  ("control-zero", old_return, b"return 0", "testAntimeridianDistanceMatchesCoreLocation"),
+                  ("control-altitude", old_return, old_return.replace(b"return ", b"let flat = ") + b"\n    let dz = (location.altitude ?? 0) - venue.altitude\n    return (flat*flat + dz*dz).squareRoot()", "testCoincidentCoordinatesIgnoreAltitude"),
+                  ("control-error-as-zero", old_guard, old_guard.replace(b"return nil",b"return 0"), "testUnsuccessfulResultsHaveNoDistance")
+              ]
+              good = True
+              try:
+                  for label, old, new, only in controls:
+                      if original.count(old) != 1: raise RuntimeError("negative-control anchor not unique")
+                      source.write_bytes(original.replace(old,new,1))
+                      good = run(label,"debug",only,True) and good
+              finally:
+                  source.write_bytes(original)
+              if source.read_bytes() != original: raise RuntimeError("could not restore the isolated projection")
+              return int(not (run("real-release", "release") and good))
+          if __name__ == "__main__": sys.exit(main())
+          PY
+      - id: setup
+        name: Initialize pinned native submodules; verify exact optional exceptions, prerequisites and Metal
+        run: |
+          set -euo pipefail
           for n in 1 2 3 4; do
             if git submodule update --init --recursive --depth 1 --jobs 6; then break; fi
-            if [ "$n" = 4 ]; then exit 1; fi
+            test "$n" != 4 || exit 1
             sleep "$((10*n))"
           done
           git submodule status --recursive > "$RUNNER_TEMP/loom-pins.txt"
@@ -93,47 +261,182 @@ jobs:
                 test "$(git -C third-party/widget-sandbox/packages/ios/Sources/CQuickJS/quickjs config --blob HEAD:.gitmodules --get submodule.test262.update)" = none ;;
               *) printf 'Unexpected submodule status: %s\n' "$line" >&2; exit 1 ;;
             esac
-            printf 'Explicitly optional at pinned revision: %s\n' "$line"
+            printf 'Pinned, upstream-marked optional: %s\n' "$line"
           done < "$RUNNER_TEMP/loom-pins.txt"
           brew install cmake ninja meson nasm yasm openssl@3 zlib autoconf libtool automake pkg-config
-          if ! xcodebuild -showComponent MetalToolchain 2>&1 | grep -F 'Status: installed'; then
+          if ! xcodebuild -showComponent MetalToolchain > "$RUNNER_TEMP/metal.txt" 2>&1 || ! grep -F 'Status: installed' "$RUNNER_TEMP/metal.txt"; then
             xcodebuild -downloadComponent MetalToolchain
-            xcodebuild -showComponent MetalToolchain 2>&1 | grep -F 'Status: installed'
-          fi
-      - name: Apply documented Xcode 27 changes locally
-        id: compat
-        run: bash scripts/xcode27.sh apply
-      - name: Build native libraries
-        run: |
-          set -euo pipefail
-          if bash scripts/configure_frameworks.sh > "$RUNNER_TEMP/native.log" 2>&1; then
-            echo "configure_frameworks.sh: success"
-          else
-            rc=$?
-            tail -150 "$RUNNER_TEMP/native.log" >&2
-            exit "$rc"
+            xcodebuild -showComponent MetalToolchain > "$RUNNER_TEMP/metal.txt" 2>&1
+            grep -F 'Status: installed' "$RUNNER_TEMP/metal.txt"
           fi
           df -h .
-      - name: Build unsigned Telegram Debug workspace
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+      - id: compat
+        name: Apply only the tracked Xcode 27 compatibility recipe locally
+        run: bash scripts/xcode27.sh apply
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+      - id: native
+        name: Build every prerequisite native framework
         run: |
           set -euo pipefail
-          bash scripts/prepare-share-loom.sh
-          xcodebuild -quiet -workspace Telegram-Mac.xcworkspace -scheme Telegram \
-            -configuration Debug -destination 'platform=macOS,arch=arm64' \
-            -derivedDataPath "$PWD/.build/Debug" MACOSX_DEPLOYMENT_TARGET=12.0 \
-            CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO build
-          echo "Unsigned Telegram Debug build: success"
-      - name: Revert only Xcode 27 compatibility adjustments
-        if: always() && steps.compat.outcome == 'success'
+          export BUILD_TIMING_LOG="$RUNNER_TEMP/timing.tsv"
+          ret=0; bash scripts/configure_frameworks.sh > "$RUNNER_TEMP/native.log" 2>&1 || ret=$?
+          echo "configure_frameworks exit=$ret"; tail -100 "$RUNNER_TEMP/native.log"
+          if test -f "$BUILD_TIMING_LOG"; then cat "$BUILD_TIMING_LOG"; fi
+          df -h .; exit "$ret"
+        if: ${{ !cancelled() && steps.compat.outcome == 'success' }}
+      - id: prepare
+        name: Prepare generated shared Loom sources for the workspace
+        run: bash scripts/prepare-share-loom.sh
+        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
+      - id: harness
+        name: Install local test evidence recorder (not part of the checkout)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: |
+          cat > "$RUNNER_TEMP/stories-tests.py" <<'PY'
+          from collections import Counter
+          import json, os, pathlib, re, subprocess, sys
+          scheme, mode = sys.argv[1:]
+          package = scheme.removesuffix("Tests")
+          target = pathlib.Path("packages") / package / "Tests" / scheme
+          focus = {"StoriesUITests": ["StoryVenueDistanceTests"]}
+          pinned = {"StoriesUITests": 98}
+          focused_counts = {"StoriesUITests": 3}
+          assert scheme in pinned and mode in {"full", "focused"}
+          if mode == "focused":
+              assert scheme in focus
+          out = pathlib.Path(os.environ["RUNNER_TEMP"])
+          label = f"{scheme}-{mode}"
+          bundle = out / (label + ".xcresult")
+          log = out / (label + ".log")
+          wrapper = pathlib.Path("packages") / package / "Tests/run-tests.sh"
+          # The local StoriesUI entry point preserves its package-specific native link flags.
+          cmd = (["bash", str(wrapper)] if wrapper.is_file() else ["bash", "scripts/xcodebuild-package-tests.sh", scheme])
+          cmd += ["-quiet", "-configuration", "Debug", "-derivedDataPath", os.environ["DD"],
+                  "-parallel-testing-enabled", "NO", "-resultBundlePath", str(bundle),
+                  "MACOSX_DEPLOYMENT_TARGET=12.0", "COMPILER_INDEX_STORE_ENABLE=NO",
+                  "CODE_SIGN_IDENTITY=-", "DEVELOPMENT_TEAM="]  # Only ad-hoc local XCTest signing, never provisioning.
+          if mode == "focused":
+              cmd.extend("-only-testing:" + scheme + "/" + c for c in focus[scheme])
+          print("RUN", *cmd, flush=True)
+          with log.open("wb") as stream:
+              code = subprocess.run(cmd, stdout=stream, stderr=subprocess.STDOUT).returncode
+          print(f"xcodebuild wrapper: exit={code}", flush=True)
+          if code:
+              text = log.read_text(errors="replace").splitlines()
+              for line in [x for x in text if re.search(r"\berror:|fatal error|Undefined symbol|Missing native libraries", x)][:40]:
+                  print(line[:800])
+              for line in text[-60:]: print(line[:800])
+          errors, rows, counts = [], [], Counter()
+          try:
+              if not bundle.is_dir():
+                  raise ValueError("no xcresult; execution count is unknown, not a pass")
+              def read_report(command):
+                  result = subprocess.run(["xcrun", "xcresulttool", "get", "test-results", command, "--path", str(bundle)],
+                                          capture_output=True, text=True, errors="replace")
+                  if result.returncode:
+                      raise ValueError(f"xcresulttool {command}: exit={result.returncode} {result.stderr[-700:]}")
+                  return json.loads(result.stdout)
+              summary = read_report("summary")
+              print("xcresult counts:", json.dumps({k: summary.get(k) for k in ("result", "totalTestCount", "passedTests", "failedTests", "skippedTests", "expectedFailures")}, sort_keys=True))
+              def visit(node):
+                  if node.get("nodeType") == "Test Case":
+                      rows.append((str(node.get("nodeIdentifier", "")), str(node.get("name", "")), str(node.get("result", ""))))
+                  for child in node.get("children", []): visit(child)
+              for node in read_report("tests")["testNodes"]: visit(node)
+              counts.update(verdict for _, _, verdict in rows)
+              # This pinned revision has plain, uniquely named XCTest methods in this affected package.
+              files = list(target.rglob("*.swift"))
+              if mode == "focused": files = [p for p in files if p.stem in focus[scheme]]
+              expected = {m for f in files for m in re.findall(r"^\s*func\s+(test\w+)\s*\(\s*\)", f.read_text(), re.M)}
+              want = focused_counts[scheme] if mode == "focused" else pinned[scheme]
+              if len(expected) != want: errors.append(f"source roster {len(expected)} != pinned {want}")
+              passed = set()
+              for ident, name, verdict in rows:
+                  print(f"CASE {verdict}: {ident or name}")
+                  if verdict == "Passed":
+                      passed.update(re.findall(r"\btest\w+\b", ident + " " + name))
+              missing = expected - passed
+              if missing: errors.append("missing successful execution: " + ", ".join(sorted(missing)))
+              if not rows or counts.get("Passed", 0) != len(rows): errors.append(f"non-passing or absent cases: {dict(counts)}")
+              if summary.get("result") != "Passed" or ("totalTestCount" in summary and summary["totalTestCount"] != len(rows)):
+                  errors.append("xcresult summary did not pass or its total disagrees with named case executions")
+              if summary.get("passedTests") != counts.get("Passed", 0) or any(summary.get(k, 0) for k in ("failedTests", "skippedTests", "expectedFailures")):
+                  errors.append("xcresult summary disagrees or contains a non-pass")
+              if mode == "focused" and len(rows) != want: errors.append(f"focused selection executed {len(rows)} instead of {want}")
+          except Exception as failure:
+              errors.append(str(failure))
+          for error in errors: print(f"::error::{label}: {error}")
+          result = "passed" if not code and not errors else "failed / unverified"
+          report = pathlib.Path(os.environ["GITHUB_STEP_SUMMARY"])
+          header = not report.exists() or report.stat().st_size == 0
+          with report.open("a") as f:
+              if header: print("| Scheme / scope | Xcode exit | Cases in xcresult | Pass | Other | Evidence |\n|---|---:|---:|---:|---|---|", file=f)
+              others = "; ".join(f"{k}: {v}" for k, v in counts.items() if k != "Passed") or "none recorded"
+              n = len(rows) if rows else "not verified"
+              print(f"| {label} | {code} | {n} | {counts.get('Passed',0)} | {others} | {result} |", file=f, flush=True)
+          subprocess.run(["df", "-h", "."])
+          sys.exit(1 if code or errors else 0)
+          PY
+      - id: focused
+        name: Run the actual StoriesUITests/StoryVenueDistanceTests target, not a harness
+        if: ${{ !cancelled() && steps.native.outcome == 'success' && steps.prepare.outcome == 'success' && steps.harness.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          python3 -I "$RUNNER_TEMP/stories-tests.py" StoriesUITests focused
+      - id: app
+        name: Full unsigned Telegram Debug workspace build
+        if: ${{ !cancelled() && steps.native.outcome == 'success' && steps.prepare.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          ret=0
+          bash scripts/xcodebuild-debug.sh -quiet -destination 'platform=macOS,arch=arm64' -derivedDataPath "$DD" \
+            MACOSX_DEPLOYMENT_TARGET=12.0 CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO build > "$RUNNER_TEMP/app.log" 2>&1 || ret=$?
+          echo "Telegram Debug build exit=$ret"; tail -100 "$RUNNER_TEMP/app.log"; df -h .
+          exit "$ret"
+      - id: suites
+        name: Run every test in the affected real StoriesUITests workspace scheme
+        if: ${{ !cancelled() && steps.native.outcome == 'success' && steps.prepare.outcome == 'success' && steps.harness.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          python3 -I "$RUNNER_TEMP/stories-tests.py" StoriesUITests full
+      - id: revert
+        name: Revert only the local Xcode 27 changes
+        if: ${{ !cancelled() && (steps.compat.outcome == 'success' || steps.compat.outcome == 'failure') }}
         run: bash scripts/xcode27.sh revert
-      - name: Check changed targets and app type-check smoke test
+      - id: clean
+        name: Verify the tracked candidate was not altered
+        if: ${{ !cancelled() && steps.revert.outcome == 'success' }}
         run: |
           set -euo pipefail
           git status --short --untracked-files=no
-          git diff --exit-code --ignore-submodules=dirty --stat HEAD
-          echo "Baseline equals HEAD: no candidate Swift changes are expected."
-          tools/tgcheck --changed --base "$BASE_SHA" --dd "$PWD/.build/Debug/Build"
-          tools/tgcheck --app --flavour debug --dd "$PWD/.build/Debug/Build"
-      - name: Record final disk state
-        if: always()
-        run: df -h .
+          git diff --exit-code --ignore-submodules=dirty "$CANDIDATE_SHA" --
+          git diff --check "$BASE_SHA" "$CANDIDATE_SHA"
+      - id: tc
+        name: Type-check changed targets and independently smoke-test the app command
+        if: ${{ !cancelled() && steps.revert.outcome == 'success' && steps.native.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          if ! test -d "$DD/Build"; then echo "::error::DerivedData/Build unavailable; neither type-check can be claimed"; exit 2; fi
+          changed=0; app=0
+          tools/tgcheck --changed --base "$BASE_SHA" --dd "$DD/Build" || changed=$?
+          tools/tgcheck --app --flavour debug --dd "$DD/Build" || app=$?
+          echo "tgcheck --changed exit=$changed; tgcheck --app exit=$app" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$changed" = 0 && test "$app" = 0
+      - name: Require each phase; report unsuccessful or blocked prerequisites explicitly
+        if: ${{ always() }}
+        env:
+          PHASES: ${{ toJSON(steps) }}
+        run: |
+          df -h .
+          python3 -I - <<'PY'
+          import json, os, sys
+          steps = json.loads(os.environ["PHASES"])
+          keys = "checkout toolchain smoke setup compat native prepare harness focused app suites revert clean tc".split()
+          outcomes = {k: steps.get(k, {}).get("outcome", "not-started") for k in keys}
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              print("\n### macOS verification phases", file=f)
+              for k, v in outcomes.items():
+                  print(f"{k}: {v}"); print(f"- {k}: {v}", file=f)
+          sys.exit(int(any(v != "success" for v in outcomes.values())))
+          PY
