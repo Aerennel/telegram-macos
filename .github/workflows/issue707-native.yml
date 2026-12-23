@@ -1,0 +1,96 @@
+name: "Fork verification: Share community search #707"
+on:
+  push:
+    branches: [ci/loom-707-xcode27]
+    paths:
+      - .github/workflows/issue707-native.yml
+      - .github/ci707/verify.py
+permissions:
+  contents: read
+
+# This control workflow belongs on the fork CI branch. Never add it to the PR.
+jobs:
+  verify:
+    if: github.repository == 'Aerennel/telegram-macos' && github.event.repository.private == false && github.event.repository.fork == true
+    runs-on: xcode-27
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        version: [baseline, candidate]
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      GIT_TERMINAL_PROMPT: "0"
+      BASE: e7d0b4295a16afa3417a22b1654315c0042faf3f
+      CANDIDATE: 97ef761e7f3f9112a32d0a92fbb15a69c19a0a2e
+      LOOM: 38a246add08f1fa8792afd3b32c47bccfdc90476
+      SOURCE: packages/LoomTelegram/Tests/LoomTelegramTests/ShareExtensionFlowTests.swift
+      BLOB: 114bb6812ec162e38e4c1aa6cd28859ec65d1480
+      VARIANT: ${{ matrix.version }}
+    steps:
+      - name: Read verification driver from control branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: control
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/ci707
+          persist-credentials: false
+      - name: Clean immutable source checkout (not the workflow branch)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: source
+          ref: 97ef761e7f3f9112a32d0a92fbb15a69c19a0a2e
+          fetch-depth: 2
+          submodules: false
+          persist-credentials: false
+      - name: Verify source hashes, runner, SDK and exact public Loom gitlink
+        id: prepare
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/receipt"
+          exec > >(tee "$RUNNER_TEMP/receipt/provenance.log") 2>&1
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-list --parents -n1 HEAD)" = "$CANDIDATE $BASE"
+          test "$(git diff --name-only "$BASE" "$CANDIDATE")" = "$SOURCE"
+          test "$(git rev-parse "$CANDIDATE:$SOURCE")" = "$BLOB"
+          test "$(git rev-parse "$BASE:$SOURCE")" = "9bdb9667bf57ef36e4133e47b37859d1e1f05081"
+          git diff --check "$BASE" "$CANDIDATE"
+          git diff --numstat "$BASE" "$CANDIDATE"
+          subject="$CANDIDATE"; if [[ "$VARIANT" == baseline ]]; then subject="$BASE"; fi
+          git checkout --quiet --detach "$subject"
+          test "$(git rev-parse HEAD)" = "$subject"
+          test "$(git rev-parse HEAD:packages/Loom)" = "$LOOM"
+          git config --local submodule.packages/Loom.url https://github.com/TelegramMessenger/Loom.git
+          git submodule update --init --checkout --depth 1 -- packages/Loom
+          test "$(git -C packages/Loom rev-parse HEAD)" = "$LOOM"
+          test -z "$(git -C packages/Loom ls-files --stage | awk '$1 == 160000 {print}')"
+          test ! -e submodules/telegram-ios/.git
+          test -z "$(git status --porcelain --untracked-files=normal)"
+          printf 'subject=%s\ncandidate=%s\nbase=%s\nimage=%s %s\n' "$subject" "$CANDIDATE" "$BASE" "${ImageOS:-unspecified}" "${ImageVersion:-unspecified}"
+          git ls-tree HEAD -- packages/Loom submodules/telegram-ios "$SOURCE"
+          test "$(uname -sm)" = "Darwin arm64"
+          sw_vers; xcode-select --print-path; xcodebuild -version | tee "$RUNNER_TEMP/receipt/xcode-version.txt"
+          grep -Eq '^Xcode 27([. ]|$)' "$RUNNER_TEMP/receipt/xcode-version.txt"
+          selected_swift="$(xcrun --find swift)"
+          export PATH="$(dirname "$selected_swift"):$PATH"
+          printf '%s\n' "$(dirname "$selected_swift")" >> "$GITHUB_PATH"
+          printf 'DEVELOPER_DIR=%s\n' "$(xcode-select --print-path)" >> "$GITHUB_ENV"
+          test "$(command -v swift)" = "$selected_swift"
+          xcrun swift --version; swift --version; xcrun --sdk macosx --show-sdk-version
+          command -v swift; git --version; python3 --version; df -h .
+      - name: Run normal class, regression control, real Loom document and full package
+        timeout-minutes: 130
+        working-directory: source
+        shell: bash
+        run: python3 -I -B ../control/.github/ci707/verify.py "$VARIANT" "$RUNNER_TEMP/receipt"
+      - name: Preserve raw receipts, including failed checks
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: share707-${{ matrix.version }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/receipt
+          if-no-files-found: error
+          retention-days: 7
