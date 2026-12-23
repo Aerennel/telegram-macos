@@ -1,0 +1,500 @@
+# Fork-only, one previously arranged push. No tag/PR, signing, cache, external publishing or secrets.
+# Require Personal Free M2, >=120 minutes still available, billing OFF and no concurrent CI before installing the temporary hook.
+workflows:
+  share-707-native-r3:
+    name: Share 707 Metal prerequisite and native gates (free M2)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    triggering:
+      events: [push]
+      branch_patterns:
+        - pattern: ci/codemagic-707-xcode27-r3
+          include: true
+          source: true
+    when:
+      condition: >-
+        env.BUILD_NUMBER == "1" and event.ref == "refs/heads/ci/codemagic-707-xcode27-r3" and
+        event.repository.full_name == "Aerennel/telegram-macos" and
+        event.before == "eae1bda8270e86d3c42b63198652e0442a9aa287" and
+        event.head_commit.message == "ci: probe Metal before issue 707 on Codemagic M2" and
+        not event.created and not event.deleted and not event.forced
+    environment:
+      xcode: '27.2'
+      vars:
+        CM_RECURSIVE_SUBMODULE_INIT: 'false'
+        CM_CLONE_DEPTH: '2'
+    scripts:
+      - name: Verify native Metal, then compare the exact public baseline and candidate
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          python3 -I -B - <<'PY_VERIFY'
+          """One disposable free M2, exact immutable reviewed driver, no app build or credentials."""
+          import collections
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import signal
+          import subprocess as sp
+          import sys
+          import tempfile
+          import threading
+          import time
+          import zipfile
+          
+          POLICY = "eae1bda8270e86d3c42b63198652e0442a9aa287"
+          HEAD = "97ef761e7f3f9112a32d0a92fbb15a69c19a0a2e"
+          BASE = "e7d0b4295a16afa3417a22b1654315c0042faf3f"
+          LOOM = "38a246add08f1fa8792afd3b32c47bccfdc90476"
+          IOS = "edcf15188e249e0521697924ab987a5a30619e46"
+          BRANCH = "ci/codemagic-707-xcode27-r3"
+          SUBJECT = "ci: probe Metal before issue 707 on Codemagic M2"
+          FORK = "https://github.com/Aerennel/telegram-macos.git"
+          ENGINE = "https://github.com/TelegramMessenger/Loom.git"
+          DR = ".github/ci707/verify.py"
+          DR_BLOB = "1e6d9dd4f26a8095c4783a902ed73f048c74d2c7"
+          DR_HASH = "ecd902b9cbc3f3a4c151561ace5ea3dc2d09488dd1f9d62ec73e78a88e26dcef"
+          APP_HASH = "46728c985b653b19afa79b01e7f7505e68f05c7f5134f0fcf2d5a8eac94152b5"
+          TEST = "packages/LoomTelegram/Tests/LoomTelegramTests/ShareExtensionFlowTests.swift"
+          BLOBS = {"baseline": "9bdb9667bf57ef36e4133e47b37859d1e1f05081", "candidate": "114bb6812ec162e38e4c1aa6cd28859ec65d1480"}
+          TEST_NAME = "LoomTelegramTests.ShareExtensionFlowTests/testCommunitySearchFiltersLateUpdatesAndCurrentRowsOnReturn"
+          T0 = time.monotonic()
+          FINAL = T0 + 105 * 60  # reserve 15 minutes under the provider's 120-minute hard ceiling
+          BASE_END = T0 + 47 * 60  # a baseline suite hang must not consume the candidate window
+          
+          
+          def need(ok, message):
+              if not ok:
+                  raise ValueError(message)
+          
+          
+          def sha(data):
+              return hashlib.sha256(data).hexdigest()
+          
+          
+          def write(path, data):
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+          
+          
+          def note(*words):
+              print(*words, flush=True)
+          
+          
+          def scope(env):
+              need(env.get("CM_TRIGGER_SOURCE") == "webhook" and env.get("CM_BRANCH") == BRANCH, "wrong trigger or branch")
+              need(env.get("BUILD_NUMBER") == "1", "this one-shot workflow has already been consumed")
+              need(not env.get("CM_TAG") and env.get("CM_PULL_REQUEST", "false").lower() == "false" and not env.get("CM_PULL_REQUEST_NUMBER"), "tags/PRs not allowed")
+              need(sha(env.get("CM_PROJECT_ID", "").encode()) == APP_HASH, "wrong Codemagic project")
+              # Custom-source apps don't set CM_REPO_SLUG; the public fork tip and hashed project ID are independently required.
+              need(env.get("CM_REPO_SLUG", "").lower() in ("", "aerennel/telegram-macos"), "unexpected repository")
+              need(re.fullmatch(r"[a-f0-9]{40}", env.get("CM_COMMIT","")) is not None, "missing immutable control commit")
+              need(env.get("CM_RECURSIVE_SUBMODULE_INIT") == "false", "control clone must not initialize private or recursive submodules")
+          
+          
+          def bounded(end, maximum):
+              left = min(maximum, end - time.monotonic())
+              if left < 1:
+                  raise TimeoutError("allocated verification time exhausted")
+              return left
+          
+          
+          def out(args, cwd, env, end, maximum=180):
+              # These are fixed public URLs and trusted local commands. Never print repo config, tokens, or the environment.
+              try:
+                  return sp.check_output(args, cwd=cwd, env=env, text=True, stderr=sp.STDOUT, timeout=bounded(end, maximum)).strip()
+              except sp.CalledProcessError as exc:
+                  raise RuntimeError(f"{args[0]} exited {exc.returncode}: {exc.output[-2000:]}") from exc
+          
+          
+          def git(cwd, env, end, *args):
+              return out(["git", "-c", "credential.helper=", "-c", "credential.interactive=false", "-c", "core.hooksPath=/dev/null", *args], cwd, env, end)
+          
+          
+          def public_env(tmp):
+              # No service tokens, SSH identities, signing groups, or credential-helper configuration cross into public Git.
+              home = tmp/"git-home"
+              home.mkdir()
+              return dict(PATH=os.environ["PATH"], HOME=str(home), LC_ALL="C", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                          GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="/usr/bin/false", GIT_ALLOW_PROTOCOL="https")
+          
+          
+          def control(cfg, env):
+              end = min(BASE_END, T0+300)
+              g = lambda *a: git(cfg, env, end, *a)
+              revision = os.environ["CM_COMMIT"]
+              need(g("rev-list","--parents","-n1","HEAD") == revision + " " + POLICY, "control commit must be the one nonmerge child of reviewed policy")
+              need(g("show","-s","--format=%s","HEAD") == SUBJECT, "wrong one-shot commit subject")
+              need(g("diff","--name-only",POLICY,revision) == "codemagic.yaml", "only codemagic.yaml may differ from reviewed control")
+              need(g("diff","--exit-code","HEAD","--","codemagic.yaml",DR) == "", "control files differ from committed bytes")
+              need(g("rev-parse","HEAD:"+DR) == DR_BLOB and not (cfg/DR).is_symlink() and sha((cfg/DR).read_bytes()) == DR_HASH, "unreviewed driver")
+              need(not (cfg/"submodules/telegram-ios/.git").exists(), "unexpected private submodule in control checkout")
+              for branch, tip in ((BRANCH,revision),("test/share-community-search-707",HEAD)):
+                  ref = "refs/heads/" + branch
+                  need(g("ls-remote","--exit-code",FORK,ref).split() == [tip,ref], "verified public fork branch does not match expected commit: "+branch)
+              return revision
+          
+          
+          # Normalized, previously observed terminal receipts. No provider API requests or credentials.
+          # The separate operator preflight must recheck no current jobs, Personal Free M2 balance >=120,
+          # and billing off immediately before installing the temporary push hook and committing this file.
+          HISTORICAL_RECORD = '{"github":{"head_sha":"eae1bda8270e86d3c42b63198652e0442a9aa287","jobs":[{"completed_at":"2026-12-23T04:20:23Z","conclusion":"cancelled","id":158285763733,"name":"verify (baseline)","status":"completed","steps_recorded":0},{"completed_at":"2026-12-23T04:35:24Z","conclusion":"cancelled","id":158285763931,"name":"verify (candidate)","status":"completed","steps_recorded":0}],"repository":"Aerennel/telegram-macos","run_id":51243622638},"previous_codemagic":{"all_gates_passed":false,"baseline":"not started","blocker":"HTTP Error 403: rate limit exceeded","candidate":"not started","control":"d10e97d8bf539bd8601700b7cc29385704a8d9b9","source_receipt_zip_sha256":"e7eb03a93521927ea14edd532fd58411b560c1a4ffedb5f719c0d1b04bc604bf","source_summary_sha256":"9b722e30c01567310643a9ef7bb5ad171ddb10e1eeb5bd868aee0ed787e1ca36"},"record_type":"Historical terminal job observations, normalized; this is not a live service-status check."}'
+          HISTORICAL_SHA256 = "73593268c4c03d7a59196b133c85504a1000473019422b34d37aa9c135dc3c2e"
+          
+          
+          def historical_preflight():
+              need(sha(HISTORICAL_RECORD.encode("ascii")) == HISTORICAL_SHA256, "historical receipt fingerprint mismatch")
+              data = json.loads(HISTORICAL_RECORD)
+              gh, old = data["github"], data["previous_codemagic"]
+              need(gh["repository"] == "Aerennel/telegram-macos" and gh["run_id"] == 51243622638 and gh["head_sha"] == POLICY, "wrong historical GitHub run")
+              need([j["id"] for j in gh["jobs"]] == [158285763733,158285763931] and
+                  all(j["status"] == "completed" and j["conclusion"] == "cancelled" and j["steps_recorded"] == 0 for j in gh["jobs"]), "wrong historical terminal states")
+              need(old["all_gates_passed"] is False and old["baseline"] == old["candidate"] == "not started" and
+                  old["control"] == "d10e97d8bf539bd8601700b7cc29385704a8d9b9", "wrong previous fallback record")
+              return {"normalized_sha256": HISTORICAL_SHA256, "record":data, "live_provider_query_from_runner":False,
+                      "launch_precondition":"Operator rechecks no active CI and sufficient free personal M2 minutes with billing off before arming the temporary hook; the embedded receipts are historical only."}
+          
+          
+          def native_env(cfg, end):
+              env = {k:os.environ[k] for k in ("PATH","HOME","TMPDIR","LANG","LC_ALL","LC_CTYPE","USER","LOGNAME","SHELL","__CF_USER_TEXT_ENCODING") if k in os.environ}
+              env.update(DEVELOPER_DIR="/Applications/Xcode-27.2.app/Contents/Developer", PYTHONDONTWRITEBYTECODE="1", GIT_TERMINAL_PROMPT="0", CI="true")
+              command = lambda *a: out(a,cfg,env,end)
+              need(command("uname","-sm") == "Darwin arm64", "real ARM macOS runner required")
+              xcode = command("xcodebuild","-version")
+              need(xcode.splitlines() == ["Xcode 27.2", "Build version 27B52"], "unexpected Xcode version/build: "+xcode)
+              swift = command("xcrun","--find","swift")
+              need(Path(swift).is_file() and Path(env["DEVELOPER_DIR"]) in Path(swift).parents, "swift is not from selected Xcode")
+              env["PATH"] = str(Path(swift).parent) + os.pathsep + env["PATH"]
+              need(command("/usr/bin/which","swift") == swift, "official wrappers would not use selected Swift")
+              provenance = {k:command(*v) for k,v in {"macos":["sw_vers"], "architecture":["uname","-sm"], "cpu":["sysctl","-n","machdep.cpu.brand_string"],
+                  "sdk":["xcrun","--sdk","macosx","--show-sdk-version"], "swift":["swift","--version"], "git":["git","--version"]}.items()}
+              provenance.update(xcode=xcode, swift_path=swift, configured_instance="mac_mini_m2")
+              return env,provenance
+          
+          
+          def source(tree, git_env, variant, end):
+              tree.mkdir()
+              g = lambda *a: git(tree,git_env,end,*a)
+              g("init","-q")
+              g("fetch","--quiet","--depth=2","--no-recurse-submodules",FORK,HEAD)
+              sha0=BASE if variant=="baseline" else HEAD
+              need(g("rev-list","--parents","-n1",HEAD) == HEAD+" "+BASE, "unexpected candidate lineage")
+              need(g("diff","--name-only",BASE,HEAD) == TEST and g("diff","--check",BASE,HEAD) == "", "unexpected candidate scope/whitespace")
+              g("checkout","-q","--detach",sha0)
+              need(g("rev-parse","HEAD") == sha0 and g("hash-object",TEST) == BLOBS[variant], "unexpected tested source bytes")
+              need(g("rev-parse","HEAD:packages/Loom") == LOOM and g("rev-parse","HEAD:submodules/telegram-ios") == IOS, "unexpected gitlink")
+              g("config","--local","submodule.packages/Loom.url",ENGINE)
+              g("submodule","update","--init","--checkout","--depth","1","--","packages/Loom")
+              need(g("-C","packages/Loom","rev-parse","HEAD") == LOOM, "public Loom checkout not exact")
+              need(not any(line.startswith("160000 ") for line in g("-C","packages/Loom","ls-files","--stage").splitlines()), "unexpected nested gitlink")
+              need(not (tree/"submodules/telegram-ios/.git").exists() and g("status","--porcelain","--untracked-files=normal") == "", "private input or dirty source")
+              return {"subject":sha0,"candidate":HEAD,"base":BASE,"test_blob":BLOBS[variant],"loom":LOOM,"ios_not_fetched":IOS,
+                      "scope":g("diff","--numstat",BASE,HEAD),"driver_sha256":DR_HASH}
+          
+          
+          def stop_process_group(proc):
+              try:
+                  os.killpg(proc.pid,signal.SIGTERM)
+              except ProcessLookupError:
+                  pass
+              # The leader may exit before a child. Do not start the second variant until this group is stopped.
+              cutoff=time.monotonic()+5
+              while time.monotonic()<cutoff:
+                  proc.poll()
+                  try:
+                      os.killpg(proc.pid,0)
+                  except ProcessLookupError:
+                      break
+                  time.sleep(0.1)
+              try:
+                  os.killpg(proc.pid,signal.SIGKILL)
+              except ProcessLookupError:
+                  pass
+              proc.wait(timeout=10)
+          
+          
+          def run_driver(tree, driver, native, variant, receipt, run_tmp, end):
+              run_tmp.mkdir()
+              env=dict(native,RUNNER_TEMP=str(run_tmp))
+              args=[sys.executable,"-I","-B",str(driver),variant,str(receipt)]
+              timeout=bounded(end, 105*60)
+              # Keep the live transcript outside the reviewed driver's per-variant hash manifest.
+              with (receipt.parent/(variant+"-driver.log")).open("xb") as file:
+                  proc=sp.Popen(args,cwd=tree,env=env,stdout=sp.PIPE,stderr=sp.STDOUT,start_new_session=True)
+                  def drain():
+                      for line in iter(proc.stdout.readline,b""):
+                          file.write(line);file.flush()
+                          note("["+variant+"]", line.decode(errors="replace").rstrip())
+                  stream=threading.Thread(target=drain, daemon=True); stream.start()
+                  try:
+                      rc=proc.wait(timeout=timeout)
+                  except sp.TimeoutExpired:
+                      stop_process_group(proc)
+                      return "TIMEOUT"
+                  finally:
+                      stream.join(timeout=10)
+                  need(not stream.is_alive(), "driver output did not close")
+              return rc
+          
+          
+          def partial(run_tmp,receipt):
+              # Interrupted runs may leave tgtest's canonical raw reports in temp. Label as partial, never use as passes.
+              for f in run_tmp.glob("tg707-*/*/packages-LoomTelegram*"):
+                  if f.is_file() and not f.is_symlink() and f.suffix in (".xml",".log"):
+                      dest=receipt/"interrupted-reports"/f.relative_to(run_tmp)
+                      dest.parent.mkdir(parents=True,exist_ok=True)
+                      import shutil
+                      shutil.copyfile(f,dest)
+          
+          
+          def compare(evidence):
+              result={}
+              for gate in ("class","full-package","full-package/serial"):
+                  files=[evidence/v/gate/"cases.json" for v in ("baseline","candidate")]
+                  if not all(p.is_file() for p in files):
+                      result[gate]={"coverage":"insufficient receipts; no green inference"}
+                      continue
+                  raw=[json.loads(p.read_text()) for p in files]
+                  if any(not rows or len({row["id"] for row in rows}) != len(rows) for rows in raw):
+                      result[gate]={"coverage":"empty or duplicate testcase IDs; see raw receipts, no green inference"}
+                      continue
+                  a,b=[{row["id"]:row["state"] for row in rows} for rows in raw]
+                  result[gate]={"baseline_counts":dict(collections.Counter(a.values())),"candidate_counts":dict(collections.Counter(b.values())),
+                      "added":sorted(b.keys()-a.keys()),"missing":sorted(a.keys()-b.keys()),"changes_on_shared_ids":{k:[a[k],b[k]] for k in sorted(a.keys()&b.keys()) if a[k]!=b[k]},
+                      "shared_nonpassing":{k:a[k] for k in sorted(a.keys()&b.keys()) if a[k] == b[k] and b[k] != "passed"},
+                      "new_test_candidate":b.get(TEST_NAME),"new_test_baseline":a.get(TEST_NAME)}
+              return result
+          
+          
+          # R2 reached this compiler task on both inputs but did not expose Metal's own diagnostic.
+          # A prerequisite, not a substitute for any test, build or source in the immutable driver.
+          PROBE_END = T0 + 10 * 60  # includes the initial control checks, source fetch and any one official install
+          R2 = {"control":"512de4554b3299617248914996fbc6dfd4a30ee9","zip_sha256":"4e7fb23a4036552f57c4625252525c432a35cd2fb70bb4c466019dbdf802f98d",
+                "summary_sha256":"de15b0bc94eab1c109ef30bbdcbae8a58870040f5a040b9d996d5f846953a5ae",
+                "observation":"Base and candidate stopped in CompileMetalFile before XCTest, without xUnit. Missing component is not established by R2."}
+          SHADERS = {"LoomShaderHeader.metal":"935b17407f25790e9a844338d29c869b07265969",
+                     "LoomShaders.metal":"777ad9a0b53092904746fc75a08b1a0b680e42c5",
+                     "LoomMetalGlassPyramid.metal":"d1336f75688efbd67c74fc79eea1e9a2240189f0",
+                     "LoomMetalGlass.metal":"39d71f49411dab7259bbcce8dc3fb3ffbb651610"}
+          KERNEL = ("#include <metal_stdlib>\nusing namespace metal;\n"
+                    "kernel void qa707_copy(device uint *out [[buffer(0)]], uint index [[thread_position_in_grid]]) { out[index] = index; }\n")
+          
+          
+          def metal_command(receipt, name, args, cwd, native, end, maximum=45):
+              rec=receipt/name;rec.mkdir()
+              args=list(map(str,args)); write(rec/"command.json",args)
+              result={"exit":"not started","launched":False};started=time.monotonic()
+              with (rec/"stdout").open("xb") as stdout,(rec/"stderr").open("xb") as stderr:
+                  try:
+                      timeout=bounded(end,maximum)
+                      p=sp.Popen(args,cwd=cwd,env=dict(native,LC_ALL="C"),stdin=sp.DEVNULL,stdout=stdout,stderr=stderr,start_new_session=True)
+                      result["launched"]=True
+                      try:
+                          result["exit"]=p.wait(timeout=timeout)
+                      except sp.TimeoutExpired:
+                          stop_process_group(p);result["exit"]="TIMEOUT"
+                  except (OSError,TimeoutError) as exc:
+                      result["error"]=str(exc)
+              result["seconds"]=round(time.monotonic()-started,2)
+              write(rec/"outcome.json",result)
+              raw=(rec/"stdout").read_text(errors="replace")+"\n"+(rec/"stderr").read_text(errors="replace")
+              return result["exit"],raw
+          
+          
+          def missing_component(status_rc,status,diagnostic):
+              # A usable initial tool never calls this. Never infer absence from a nonzero query, an unparseable
+              # status, a hint/note, a conditional, a generic unable-to-find-tool error, or a missing .dia.
+              fields=re.findall(r"(?im)^[ \t]*status[ \t]*:[ \t]*([^\r\n]*)$",status)
+              if status_rc==0 and len(fields)==1 and fields[0].strip().lower().rstrip(".") in (
+                      "not installed","not downloaded","uninstalled","absent","missing"):
+                  return "explicit, unambiguous absent MetalToolchain status"
+              # Accept only affirmative errors from the failing native compiler/linker stderr. The Metal
+              # wrapper's known wording is "error: cannot execute tool 'metal' due to missing Metal Toolchain; ...".
+              header=r"(?i)^\s*(?:(?:xcrun|metal(?:lib)?|xcodebuild):\s*)?(?:fatal\s+)?error:\s*(.+)$"
+              reason=(r"(?i)^(?:(?:cannot|can't|could not|unable to)\s+(?:execute|run)\s+(?:the\s+)?(?:tool|utility)\s+"
+                      r"""['"]?(?:metal|metallib)['"]?\s+(?:due to|because of)\s+(?:the\s+)?missing\s+metal\s*toolchain"""
+                      r"|(?:the\s+)?metal\s*toolchain\s+(?:is\s+)?(?:missing|not (?:installed|found|downloaded))"
+                      r"|missing\s+(?:the\s+)?metal\s*toolchain)(?:\s*$|[.;:]\s*(?:.*)$)")
+              for line in diagnostic.splitlines():
+                  err=re.match(header,line)
+                  if err and re.match(reason,err[1]):
+                      return "explicit missing Metal toolchain error on native compiler/linker stderr"
+              return None
+          
+          
+          def metal_preflight(cfg,tmp,ge,native,provenance,evidence,summary):
+              log=evidence/"metal-preflight";log.mkdir()
+              work=tmp/"metal-only";work.mkdir()
+              report={"scope":"prerequisite only; no XCTest or full app build", "passes":False, "install_invocations":0,
+                      "source_cache":"pristine pinned baseline; generated diagnostics and objects outside its source tree",
+                      "previous_run":R2, "component_proven_missing_in_r2":False}
+              summary["metal_preflight"]=report
+              def save(): write(log/"result.json",report)
+              def command(name,*args,limit=45):
+                  return metal_command(log,name,args,work,native,PROBE_END,limit)
+              xcrun="/usr/bin/xcrun";xcodebuild="/usr/bin/xcodebuild"
+              try:
+                  # Descriptor text may be unavailable even on working images. Real native compile + link are decisive.
+                  need(provenance["sdk"]=="27.2" and re.fullmatch(r"Apple M2(?: \(Virtual\))?",provenance["cpu"]), "wrong M2 or macOS SDK for the Metal probes")
+                  rc,_=command("sdk",xcrun,"--sdk","macosx","--show-sdk-path")
+                  path=(log/"sdk/stdout").read_text().strip()
+                  selected=Path(native["DEVELOPER_DIR"])
+                  sdk=(selected/"Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk").resolve()
+                  need(rc==0 and sdk.is_dir() and Path(path.strip()).resolve()==sdk, "could not verify same selected macOS 27.2 SDK path")
+                  compiler=selected/"Toolchains/XcodeDefault.xctoolchain/usr/bin/metal"  # same entry point as the failing R2 SwiftBuild commands
+                  status_rc,status=command("component-before",xcodebuild,"-showComponent","MetalToolchain")
+                  command("metal-path",xcrun,"--sdk","macosx","--find","metal")
+                  command("metallib-path",xcrun,"--sdk","macosx","--find","metallib")
+                  probe=work/"qa707.metal";probe.write_text(KERNEL);(log/"qa707.metal").write_text(KERNEL)
+                  framework=work/"empty-product-search";framework.mkdir();(framework/"include").mkdir()
+                  def compile_one(tag,path):
+                      obj=work/tag;obj.mkdir();air=obj/"object.air"
+                      args=[compiler,"-c","-target","air64-apple-macos12.0","-I"+str(framework/"include"),"-F"+str(framework),"-isysroot",sdk,
+                            "-fmetal-math-mode=fast","-fmetal-math-fp32-functions=fast","-serialize-diagnostics",obj/"shader.dia","-o",air,
+                            "-MMD","-MT","dependencies","-MF",obj/"shader.dat",path]
+                      rc,diag=command(tag,*args,limit=60)
+                      ok=rc==0 and air.is_file() and air.stat().st_size>0
+                      meta={"exit":rc,"nonempty_air":bool(ok)}
+                      if ok:
+                          data=air.read_bytes();meta.update(air_sha256=sha(data),air_bytes=len(data))
+                      for n in ("shader.dia","shader.dat"):
+                          f=obj/n
+                          if f.is_file(): (log/tag/n).write_bytes(f.read_bytes())
+                      write(log/tag/"output.json",meta)
+                      err=(log/tag/"stderr").read_text(errors="replace") if isinstance(rc,int) and rc!=0 else ""
+                      return ok,err,air
+                  def generic(which):
+                      tag=which+"-compile"; ok,msg,air=compile_one(tag,probe)
+                      if not ok: return False,msg
+                      tag=which+"-link"; lib=work/(which+".metallib")
+                      rc,msg=command(tag,xcrun,"--sdk","macosx","metallib",air,"-o",lib)
+                      data=lib.read_bytes() if lib.is_file() else b""
+                      good=rc==0 and data.startswith(b"MTLB") and len(data)>4
+                      write(log/tag/"output.json",{"exit":rc,"metallib_header_ok":data[:4]==b"MTLB","bytes":len(data),"sha256":sha(data) if data else None})
+                      err=(log/tag/"stderr").read_text(errors="replace") if isinstance(rc,int) and rc!=0 else ""
+                      return good,err
+                  ok,diag=generic("before");report["initial_generic_passed"]=ok;save()
+                  if not ok:
+                      why=missing_component(status_rc,status,diag)
+                      need(why,"Metal smoke failed without an explicit missing component; preserve raw logs and stop (no download, no suite)")
+                      report.update(install_reason=why);save()
+                      # This is the documented Apple install in the selected Xcode, no alternate component, toolchain, credentials or sudo.
+                      # Reserve at least ~2.5 min for the postinstall proof and source probes.
+                      stop=min(PROBE_END-150,time.monotonic()+360)
+                      rc,_=metal_command(log,"install", [xcodebuild,"-downloadComponent","metalToolchain"],work,native,stop,360)
+                      report["install_invocations"]=int(json.loads((log/"install/outcome.json").read_text())["launched"]);save()
+                      need(rc==0,"Apple's one Metal component install failed/timed out; see raw diagnostics; no retry or suites")
+                      command("component-after",xcodebuild,"-showComponent","MetalToolchain")
+                      ok,_=generic("after");report["postinstall_generic_passed"]=ok;save()
+                      need(ok,"the same exact Metal smoke still fails after the single documented Apple install; no suites")
+                  # No probe file, product or dependency substitution in the tested working tree.
+                  tree=tmp/"src-baseline";info=source(tree,ge,"baseline",PROBE_END);write(log/"baseline-inputs.json",info)
+                  d=tree/"packages/Loom";shader_root=d/"Sources/LoomUI/Shaders"
+                  paths=sorted(shader_root.glob("*.metal")); need({p.name for p in paths}==set(SHADERS),"unexpected pristine shader inputs")
+                  for p in paths:
+                      rel=p.relative_to(d).as_posix()
+                      need(not p.is_symlink() and git(d,ge,PROBE_END,"rev-parse","HEAD:"+rel)==SHADERS[p.name] and git(d,ge,PROBE_END,"hash-object",rel)==SHADERS[p.name],
+                           "wrong clean Metal shader blob: "+p.name)
+                  report["exact_project_shader_blobs"]=SHADERS;report["project_probes"]={};save()
+                  project_air=[]
+                  for name in SHADERS:
+                      ok,_,air=compile_one("project-"+Path(name).stem,shader_root/name)
+                      report["project_probes"][name]="passed" if ok else "FAILED";save()
+                      need(ok,"generic Metal works but pinned "+name+" failed raw compilation; preserve diagnostic, no suites or further installs")
+                      project_air.append(air)
+                  # One library for this set of four AIR objects; the shared header is not a standalone entry point.
+                  lib=work/"loom-project.metallib"
+                  rc,_=command("project-link",xcrun,"--sdk","macosx","metallib",*project_air,"-o",lib)
+                  data=lib.read_bytes() if lib.is_file() else b""
+                  ok=rc==0 and data.startswith(b"MTLB") and len(data)>4
+                  report["project_link"]={"exit":rc,"metallib_header_ok":data[:4]==b"MTLB","bytes":len(data),"sha256":sha(data) if data else None}
+                  save()
+                  need(ok,"all four pristine shaders compiled but their library did not link; preserve raw logs, no suites")
+                  need(git(tree,ge,PROBE_END,"status","--porcelain","--untracked-files=normal")=="" and
+                       git(d,ge,PROBE_END,"status","--porcelain","--untracked-files=normal")=="","Metal probes dirtied baseline")
+                  report["passes"]=True
+                  return info
+              except Exception as exc:
+                  report["blocked"]=str(exc)
+                  raise
+              finally:
+                  save()
+          
+          
+          def launch(cfg, tmp, evidence, summary):
+              scope(os.environ)
+              ge=public_env(tmp)
+              summary["control"]=control(cfg,ge)
+              summary["historical_preflight"]=historical_preflight()
+              native,provenance=native_env(cfg,BASE_END)
+              summary["selected_toolchain"]=provenance
+              write(evidence/"provenance.json",summary)
+              baseline_info=metal_preflight(cfg,tmp,ge,native,provenance,evidence,summary)
+              for variant,end in (("baseline",BASE_END),("candidate",FINAL)):
+                  receipt=evidence/variant;receipt.mkdir()
+                  tree=tmp/("src-"+variant); run_tmp=tmp/("temp-"+variant)
+                  started=time.monotonic()
+                  result={"status":"NOT VERIFIED"}
+                  try:
+                      info=baseline_info if variant=="baseline" else source(tree,ge,variant,end)
+                      write(receipt/"inputs.json",info)
+                      note(variant, "exact Apple package checks:", json.dumps(info))
+                      rc=run_driver(tree,cfg/DR,native,variant,receipt,run_tmp,end)
+                      result["driver_exit"]=rc
+                      if (receipt/"stages.json").exists():
+                          result["stages"]=json.loads((receipt/"stages.json").read_text())
+                      expected={"discover","class","loom-check","loom-test","full-package","unchanged"}
+                      if variant=="candidate":
+                          expected.update(["negative-control","restored-class"])
+                      stages=result.get("stages",{})
+                      need(rc==0 and set(stages)==expected and all(s["status"]=="passed" for s in stages.values()), "native driver did not prove every gate")
+                      need((receipt/"sha256.json").is_file(), "missing final driver receipt")
+                      result["status"]="all reviewed gates passed"
+                  except Exception as exc:
+                      result["failure"]=str(exc)
+                      partial(run_tmp,receipt)
+                  result["elapsed_seconds"]=round(time.monotonic()-started,1)
+                  summary[variant]=result
+                  write(evidence/"summary.json",summary)
+                  note(variant,result["status"],"driver exit",result.get("driver_exit"),"seconds",result["elapsed_seconds"])
+              summary["comparison"]=compare(evidence)
+              return all(summary[v]["status"] == "all reviewed gates passed" for v in ("baseline","candidate"))
+          
+          
+          def main():
+              cfg=Path(os.environ["CM_BUILD_DIR"]).resolve()
+              work=Path(tempfile.mkdtemp(prefix="qa707-"))
+              evidence=work/"evidence";evidence.mkdir()
+              export=cfg/"cm-707-output";export.mkdir(exist_ok=False)
+              summary={"scope":"public-source package and real Share Loom document; no full Telegram build or live/signed app smoke",
+                       "baseline":"not started","candidate":"not started","all_gates_passed":False}
+              try:
+                  summary["all_gates_passed"]=launch(cfg,work,evidence,summary)
+              except Exception as exc:
+                  summary["blocker"]=str(exc)
+              finally:
+                  write(evidence/"summary.json",summary)
+                  # Hash only complete, stable receipt bytes after both process groups finish.
+                  def digest_file(path):
+                      h=hashlib.sha256()
+                      with path.open("rb") as src:
+                          for part in iter(lambda: src.read(1048576), b""):
+                              h.update(part)
+                      return h.hexdigest()
+                  write(evidence/"archive-sha256.json",{f.relative_to(evidence).as_posix():digest_file(f)
+                       for f in sorted(evidence.rglob("*")) if f.is_file() and not f.is_symlink()})
+                  with zipfile.ZipFile(export/"share707-native-receipts.zip","x",compression=zipfile.ZIP_DEFLATED,compresslevel=2) as z:
+                      for f in sorted(evidence.rglob("*")):
+                          if f.is_file() and not f.is_symlink():
+                              z.write(f,f.relative_to(evidence).as_posix())
+              note("Verification receipts prepared. Entire base + candidate green:",summary["all_gates_passed"],"global blocker:",summary.get("blocker"))
+              return 0 if summary["all_gates_passed"] else 1
+          
+          
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY_VERIFY
+    artifacts:
+      - cm-707-output/share707-native-receipts.zip
