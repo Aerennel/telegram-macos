@@ -19,9 +19,9 @@ test "$actual_pin" = 3215d85c8e4734ede3774e7c03cc29572621ed37
  echo "telegram checkout=$(git -C "$TG_ROOT" rev-parse HEAD)"
  sha256sum "$BASE_DOC" "$CANDIDATE_DOC" "$LOOM_BIN" "$TG_STRINGS" "$TG_ROOT/packages/LoomTelegram/Sources/LoomTelegram/Resources/prelude.loom"
 } > "$EVIDENCE/provenance.txt"
-python3 "$SCRIPTS/native_matrix.py" "$BASE_DOC" "$EVIDENCE/before" baseline full
-python3 "$SCRIPTS/native_matrix.py" "$CANDIDATE_DOC" "$EVIDENCE/after" candidate full
-python3 "$SCRIPTS/verify-native.py" "$EVIDENCE/before" "$EVIDENCE/after"
+/usr/bin/python3 "$SCRIPTS/native_matrix.py" "$BASE_DOC" "$EVIDENCE/before" baseline full
+/usr/bin/python3 "$SCRIPTS/native_matrix.py" "$CANDIDATE_DOC" "$EVIDENCE/after" candidate full
+/usr/bin/python3 "$SCRIPTS/verify-native.py" "$EVIDENCE/before" "$EVIDENCE/after"
 for version in before after; do
  if [[ "$version" = before ]]; then doc="$BASE_DOC"; else doc="$CANDIDATE_DOC"; fi
  "$LOOM_BIN" --test "${doc%.loom}.test.loom" --prelude "$TG_ROOT/packages/LoomTelegram/Sources/LoomTelegram/Resources/prelude.loom" --strings "$TG_STRINGS" | tee "$EVIDENCE/$version/upstream-sidecar.txt"

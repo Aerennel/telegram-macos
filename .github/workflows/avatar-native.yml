@@ -33,6 +33,7 @@ jobs:
             packages/EntertainmentUI
             packages/LoomTelegram
             skins
+            tools/loom/theme
             Telegram-Mac/en.lproj
       - name: Verify source revisions and paired fixtures
         run: |
@@ -41,6 +42,7 @@ jobs:
           test "$(git -C tg rev-parse HEAD)" = "$CANDIDATE"
           test "$(git -C tg rev-parse HEAD^{tree})" = 2bcdf04c8eacc84b365b91d5aa5b900dedf7a521
           test "$(git -C tg rev-parse HEAD:packages/Loom)" = "$LOOM"
+          test "$(git -C tg rev-parse HEAD:tools/loom/theme/themes.json)" = de4d324aea58990790f16689425402a6ac90fbee
           git -C tg fetch --no-tags --depth=1 origin "$BASE"
           test "$(git -C tg rev-parse "$BASE:packages/Loom")" = "$LOOM"
           test "$(git -C tg rev-parse "HEAD:$DOC_DIR/avatar.constructor.loom")" = b99f74b5cc345c24665638a2627c989ac5d1f27b
