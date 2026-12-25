@@ -1,0 +1,207 @@
+name: QR sign-in native Linux fixture (fork only)
+on:
+  push:
+    branches: [ci/qr-signin-3884-verify]
+permissions:
+  contents: read
+jobs:
+  native:
+    if: github.repository == 'Aerennel/telegram-macos'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      BASE: f29731d1ac10673046568fec687d921146f3389a
+      CANDIDATE: 3e06df3505628a3c7840224323fe0e15d16c38da
+      LOOM: 3215d85c8e4734ede3774e7c03cc29572621ed37
+      DOC: packages/AuthUI/Sources/AuthUI/Loom/auth.qr.loom
+    steps:
+      - name: Fetch candidate, without unrelated private submodules
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: Aerennel/telegram-macos
+          ref: 3e06df3505628a3c7840224323fe0e15d16c38da
+          path: tg
+          persist-credentials: false
+          sparse-checkout: |
+            packages/AuthUI
+            packages/LoomTelegram
+            Telegram-Mac/en.lproj
+      - name: Fetch the actual renderer at the application's submodule pin
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: TelegramMessenger/Loom
+          ref: 3215d85c8e4734ede3774e7c03cc29572621ed37
+          path: engine
+          persist-credentials: false
+      - name: Verify source revisions and extract pristine baseline
+        run: |
+          set -euo pipefail
+          mkdir -p evidence fixtures/before fixtures/after fixtures/data
+          test "$(git -C engine rev-parse HEAD)" = "$LOOM"
+          test "$(git -C tg rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git -C tg rev-parse HEAD^{tree})" = 2f71e3252d183fe126d5cfe74ce9fbc716fbc242
+          test "$(git -C tg rev-parse HEAD:packages/Loom)" = "$LOOM"
+          git -C tg fetch --no-tags --depth=1 origin "$BASE"
+          test "$(git -C tg rev-parse "$BASE:packages/Loom")" = "$LOOM"
+          test "$(git -C tg rev-parse "$BASE:$DOC")" = 9b823ffcedac38c4d86565ec0974a71f4db896d9
+          test "$(git -C tg rev-parse "HEAD:$DOC")" = 3e467f28c7c2f56148431f0e6fdbf2b9cc469a38
+          test "$(git -C tg rev-parse 'HEAD:packages/AuthUI/Sources/AuthUI/Loom/auth.qr.mock.json')" = d6406ab2d8e88c3a6fdcfb81e58ba9db527d069d
+          test "$(git -C tg rev-parse 'HEAD:packages/AuthUI/Sources/AuthUI/Loom/auth.qr.test.loom')" = 4df04b3ff8b86b45db6fdfae1ac155a1d45a62e6
+          root=packages/AuthUI/Sources/AuthUI/Loom
+          test "$(git -C tg rev-parse HEAD:$root/auth.root.loom)" = 6df9449f87188e474e6da7fd75c0a2d213c22585
+          test "$(git -C tg rev-parse HEAD:$root/auth.root.mock.json)" = 9714a25fb2a302cd2fc825be03c22ce1d564a094
+          test "$(git -C tg rev-parse HEAD:$root/auth.root.test.loom)" = c294da85954511e6355715c88931f9a6dc945325
+          git -C tg diff --no-renames --name-only "$BASE" "$CANDIDATE" | LC_ALL=C sort > evidence/changed-paths.txt
+          diff -u <(printf '%s\n' "$root"/auth.{qr,root}.{loom,mock.json,test.loom} | LC_ALL=C sort) evidence/changed-paths.txt
+          git -C tg show "$BASE:$DOC" > fixtures/before/auth.qr.loom
+          cp "tg/$DOC" fixtures/after/auth.qr.loom
+          printf 'Telegram before: %s\nTelegram after: %s\nLoom: %s\n' "$BASE" "$CANDIDATE" "$LOOM" > evidence/provenance.txt
+          cat > evidence/LIMITATIONS.txt <<'NOTE'
+          These are real Linux GPUI renders of the actual QR child document and Telegram host prelude with real English strings. A deliberately non-login QR test bitmap stands in for a live token. 380 x 360 is the plain child in a 640 x 360 window; 380 x 280 is the effective child when the new parent reserves 40 points on both edges for the language/update overlay. An isolated 280-point picture is NOT the whole window and does not demonstrate parent input routing. The stock parent and child document tests run separately. No full Telegram build, physical keyboard/mouse, actual multi-display system, Windows, macOS or VoiceOver test is claimed.
+          NOTE
+      - name: Install Linux runner dependencies and the verified Swift toolchain
+        run: |
+          set -euo pipefail
+          sudo apt-get -qq update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config libgl1 xauth xvfb ffmpeg qrencode zbar-tools python3-pil
+          if ! swift --version 2>/dev/null | grep -q 'Swift version 6.4.4 '; then
+            p="$RUNNER_TEMP/qr-swift"; mkdir "$p"
+            curl --fail --location --silent --show-error --retry 3 'https://download.swift.org/swift-6.4.4-release/ubuntu2404/swift-6.4.4-RELEASE/swift-6.4.4-RELEASE-ubuntu24.04.tar.gz' -o "$p/swift.tgz"
+            echo "d43c5cd756284117b617ffc7a2bfa262073c2777eb13c26ef5f2fc68b6e28ef6  $p/swift.tgz" | sha256sum -c
+            tar xzf "$p/swift.tgz" -C "$p" --strip-components=1
+            rm "$p/swift.tgz"
+            echo "$p/usr/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Build the upstream GPUI desktop capture executable
+        id: renderer
+        working-directory: engine/Devkit/desktop
+        env:
+          LOOM_HOST_AVX2: '0'
+        run: |
+          set -euo pipefail
+          swift --version | tee -a ../../../evidence/provenance.txt
+          (cd ../gpui && rustc --version && cargo --version) | tee -a ../../../evidence/provenance.txt
+          ./package.sh
+          test -x dist/LoomDesktop/LoomDesktop
+          # Keep only the finished package, not the multi-GB compiler/build caches.
+          mkdir -p ../../../renderer-artifact
+          cp dist/LoomDesktop.tar.gz ../../../renderer-artifact/
+          cp ../../../evidence/provenance.txt ../../../renderer-artifact/
+          (cd ../../../renderer-artifact && sha256sum LoomDesktop.tar.gz > SHA256SUMS)
+          cat ../../../renderer-artifact/SHA256SUMS | tee ../../../evidence/renderer-sha256.txt
+      - name: Save immutable renderer package and checksum for capture retries
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qr-native-renderer-${{ github.run_id }}-${{ github.run_attempt }}
+          path: renderer-artifact/
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+      - name: Render paired real GPUI captures, in day and night
+        id: capture
+        run: |
+          set -euo pipefail
+          cp tg/packages/AuthUI/Sources/AuthUI/Loom/auth.qr.mock.json fixtures/data/fixture-source.json
+          # A deterministic LOCAL picture (no login or network capability). No screen markup is replaced.
+          qrencode -l M -s 8 -m 4 -o fixtures/data/code.png 'QR viewport layout fixture, not a login token'
+          /usr/bin/python3 - <<'PY'
+          from pathlib import Path
+          import json
+          p = Path("fixtures/data")
+          m = json.loads((p/"fixture-source.json").read_text())
+          m["state"]["revealed"] = True
+          m["state"]["matrixVisible"] = False
+          m["state"]["data"]["token"] = "DUMMY_LAYOUT_ONLY"
+          (p/"visible.json").write_text(json.dumps(m))
+          (p/"media.json").write_text(json.dumps({"authQr:tg://login?token=DUMMY_LAYOUT_ONLY": "code.png"}))
+          PY
+          bin="$PWD/engine/Devkit/desktop/dist/LoomDesktop/LoomDesktop"
+          pre="$PWD/tg/packages/LoomTelegram/Sources/LoomTelegram/Resources/prelude.loom"
+          str="$PWD/tg/Telegram-Mac/en.lproj/Localizable.strings"
+          # auth.root.loom explicitly embeds this screen at width 380 in the real 640-wide window.
+          # Recorded images are of that child only, never portrayed as the full Telegram shell.
+          for theme in Day Night; do
+            for ver in before after; do
+              common=("$bin" "$PWD/fixtures/$ver/auth.qr.loom" --fixture --scale 1 --theme "$theme" --prelude "$pre" --strings "$str"
+                --mock "$PWD/fixtures/data/visible.json" --media "$PWD/fixtures/data/media.json")
+              for tag in short-top short-wheel tall tall-wheel; do
+                args=()
+                case "$tag" in short-*) dim=380,360;; *) dim=380,600;; esac
+                case "$tag" in *-wheel) args=(--scroll 190,180,0,-600 --wait 0.6);; esac
+                stem="evidence/$theme-$ver-$tag"
+                xvfb-run -a "${common[@]}" --size "$dim" "${args[@]}" --shot "$PWD/$stem.png" --tree "$PWD/$stem.json"
+                test -s "$stem.json" && test -s "$stem.png"
+              done
+            done
+            # Only the corrected parent actually offers a 280pt child at 640x360.
+            for tag in overlay-top overlay-wheel; do
+              args=()
+              if test "$tag" = overlay-wheel; then args=(--scroll 190,140,0,-600 --wait 0.6); fi
+              stem="evidence/$theme-after-$tag"
+              xvfb-run -a "$bin" "$PWD/fixtures/after/auth.qr.loom" --fixture --scale 1 --theme "$theme" --prelude "$pre" --strings "$str" \
+                --mock "$PWD/fixtures/data/visible.json" --media "$PWD/fixtures/data/media.json" --size 380,280 "${args[@]}" --shot "$PWD/$stem.png" --tree "$PWD/$stem.json"
+              test -s "$stem.json" && test -s "$stem.png"
+            done
+          done
+      - name: Check real image content, visible action bounds and unchanged tall layout
+        if: steps.capture.outcome == 'success'
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 - <<'PY'
+          import json, subprocess
+          from PIL import Image, ImageChops
+          from pathlib import Path
+          out=Path('evidence')
+          def shot(theme,ver,tag):
+              p=out/f"{theme}-{ver}-{tag}"
+              img=Image.open(p.with_suffix(".png")).convert("RGB")
+              height = 280 if tag.startswith("overlay") else 360 if tag.startswith("short") else 600
+              assert img.size == (380,height), (p,img.size)
+              rows=json.loads(p.with_suffix(".json").read_text())
+              frames={r["id"]:r["frame"] for r in rows if "id" in r}
+              assert all(k in frames for k in ("qr","help","cancel","passkey")),p
+              return img,frames
+          def inside(f,height):
+              x,y,w,h=map(float,f)
+              return w>0 and h>0 and x>=0 and y>=0 and x+w<=380.01 and y+h<=height+.01
+          report=[]
+          for theme in ("Day","Night"):
+              top,ft=shot(theme,"after","short-top"); end,fe=shot(theme,"after","short-wheel")
+              _,bt=shot(theme,"before","short-top"); _,be=shot(theme,"before","short-wheel")
+              assert inside(ft["qr"],360) and not inside(ft["passkey"],360),ft
+              assert not inside(be["passkey"],360),be
+              assert all(inside(fe[id],360) for id in ("cancel","passkey")),fe
+              assert fe["cancel"][1]<ft["cancel"][1] and ImageChops.difference(top,end).getbbox(),fe
+              assert be["cancel"]==bt["cancel"],(bt,be)
+              ot,of=shot(theme,"after","overlay-top"); oe,og=shot(theme,"after","overlay-wheel")
+              assert inside(of["qr"],280) and not inside(of["passkey"],280),of
+              assert all(inside(og[id],280) for id in ("cancel","passkey")),og
+              assert og["cancel"][1]<of["cancel"][1] and ImageChops.difference(ot,oe).getbbox(),og
+              for ver in ("before","after"):
+                  code=subprocess.check_output(["zbarimg","-q","--raw",str(out/f"{theme}-{ver}-short-top.png")],text=True).strip()
+                  assert code=="QR viewport layout fixture, not a login token",(theme,ver,code)
+              ref,rf=shot(theme,"before","tall")
+              for ver in ("before","after"):
+                  for tag in ("tall","tall-wheel"):
+                      im,f=shot(theme,ver,tag)
+                      for id in ("qr","help","cancel","passkey"):
+                          assert inside(f[id],600) and max(abs(a-b) for a,b in zip(f[id],rf[id]))<=1,(theme,ver,tag,id,rf[id],f[id])
+                      report.append([theme,ver,tag,"visual diff bounds vs pristine tall",ImageChops.difference(im,ref).getbbox()])
+              report.append([theme,"380x360 baseline then candidate after wheel",be["cancel"],fe["cancel"],be["passkey"],fe["passkey"]])
+          (out/'native-checks.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          PY
+      - name: Execute the checked-in QR and host-root sidecars with the native renderer
+        if: "${{ !cancelled() && steps.renderer.outcome == 'success' }}"
+        run: |
+          set -euo pipefail
+          for doc in auth.qr auth.root; do
+            xvfb-run -a engine/Devkit/desktop/dist/LoomDesktop/LoomDesktop --test "tg/packages/AuthUI/Sources/AuthUI/Loom/$doc.test.loom" --prelude tg/packages/LoomTelegram/Sources/LoomTelegram/Resources/prelude.loom --strings tg/Telegram-Mac/en.lproj/Localizable.strings | tee "evidence/$doc-native-tests.txt"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: qr-native-linux-${{ github.run_attempt }}
+          path: evidence
+          retention-days: 7
+          if-no-files-found: warn
