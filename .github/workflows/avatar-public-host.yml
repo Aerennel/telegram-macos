@@ -1,0 +1,58 @@
+name: Avatar public fallback Linux host (fork only)
+on:
+  push:
+    branches: [ci/avatar-public-host-3884]
+permissions:
+  contents: read
+jobs:
+  public-host:
+    if: github.repository == 'Aerennel/telegram-macos'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      CANDIDATE_COMMIT: 6ed0e9e4e2d3b5723f2ea49f091fa7d284ce6493
+    steps:
+      - name: Fetch CI-only scripts
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: scripts
+          persist-credentials: false
+          sparse-checkout: proof/avatar-host
+      - name: Fetch exact candidate with no private submodules
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 6ed0e9e4e2d3b5723f2ea49f091fa7d284ce6493
+          path: tg
+          persist-credentials: false
+      - name: Install official build tools on disposable Ubuntu runner
+        run: bash scripts/proof/avatar-host/setup-host-ubuntu.sh
+      - name: Build and verify public fallback host, not exact private-engine build
+        run: |
+          set -euo pipefail
+          export TG_ROOT="$PWD/tg" HOST_EVIDENCE="$PWD/host-evidence" HOST_JOBS=3
+          mkdir -p "$HOST_EVIDENCE"
+          test "$(git -C tg rev-parse HEAD^{tree})" = 2bcdf04c8eacc84b365b91d5aa5b900dedf7a521
+          test "$(git -C tg rev-parse "HEAD:packages/AvatarEditorUI/Sources/AvatarEditorUI/Loom/avatar.constructor.test.loom")" = 1df17387cca27e610bf2f0b959d909698062fb14
+          xvfb-run -a bash "$PWD/scripts/proof/avatar-host/verify-public-host.sh"
+      - name: Upload only logs and synthetic sample screenshots
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: avatar-public-host-proof-${{ github.run_attempt }}
+          path: |
+            host-evidence/provenance.txt
+            host-evidence/stages.log
+            host-evidence/status.txt
+            host-evidence/disk-kib.txt
+            host-evidence/toolchain.txt
+            host-evidence/stage.log
+            host-evidence/build-and-tests.log
+            host-evidence/full-build-and-tests.exit
+            host-evidence/registered-tests.txt
+            host-evidence/testTheAvatarConstructorOpensFromTheProfilePhotoAction.log
+            host-evidence/testTheAvatarConstructorOpensWithTheScreensOfThePackage.log
+            host-evidence/sample/*/app.log
+            host-evidence/sample/*/tree.json
+            host-evidence/sample/*/shot.png
+          retention-days: 7
+          if-no-files-found: warn
