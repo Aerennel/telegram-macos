@@ -1,0 +1,101 @@
+name: Avatar constructor Linux native check (fork only)
+on:
+  push:
+    branches: [ci/avatar-constructor-3884-verify]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  native:
+    if: github.repository == 'Aerennel/telegram-macos'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      BASE: 8c20522bca791408cc23d9a56b79fd18127eed7c
+      CANDIDATE: 6ed0e9e4e2d3b5723f2ea49f091fa7d284ce6493
+      LOOM: 3215d85c8e4734ede3774e7c03cc29572621ed37
+      DOC_DIR: packages/AvatarEditorUI/Sources/AvatarEditorUI/Loom
+    steps:
+      - name: Fetch CI-only scripts
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: scripts
+          persist-credentials: false
+          sparse-checkout: proof/avatar-ci
+      - name: Fetch candidate source and real host profile
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 6ed0e9e4e2d3b5723f2ea49f091fa7d284ce6493
+          path: tg
+          persist-credentials: false
+          sparse-checkout: |
+            packages/AvatarEditorUI
+            packages/EntertainmentUI
+            packages/LoomTelegram
+            skins
+            Telegram-Mac/en.lproj
+      - name: Verify source revisions and paired fixtures
+        run: |
+          set -euo pipefail
+          mkdir -p before after evidence
+          test "$(git -C tg rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git -C tg rev-parse HEAD^{tree})" = 2bcdf04c8eacc84b365b91d5aa5b900dedf7a521
+          test "$(git -C tg rev-parse HEAD:packages/Loom)" = "$LOOM"
+          git -C tg fetch --no-tags --depth=1 origin "$BASE"
+          test "$(git -C tg rev-parse "$BASE:packages/Loom")" = "$LOOM"
+          test "$(git -C tg rev-parse "HEAD:$DOC_DIR/avatar.constructor.loom")" = b99f74b5cc345c24665638a2627c989ac5d1f27b
+          test "$(git -C tg rev-parse "HEAD:$DOC_DIR/avatar.constructor.test.loom")" = 1df17387cca27e610bf2f0b959d909698062fb14
+          git -C tg diff --no-renames --name-only "$BASE" "$CANDIDATE" | LC_ALL=C sort > evidence/changed-paths.txt
+          diff -u <(printf '%s\n' "$DOC_DIR/avatar.constructor.loom" "$DOC_DIR/avatar.constructor.test.loom" | LC_ALL=C sort) evidence/changed-paths.txt
+          for suffix in loom mock.json test.loom; do
+            git -C tg show "$BASE:$DOC_DIR/avatar.constructor.$suffix" > "before/avatar.constructor.$suffix"
+            cp "tg/$DOC_DIR/avatar.constructor.$suffix" after/
+          done
+          test "$(git -C tg rev-parse "$BASE:$DOC_DIR/avatar.constructor.loom")" = "$(git hash-object before/avatar.constructor.loom)"
+          echo "Base=$BASE Candidate=$CANDIDATE Loom=$LOOM" | tee evidence/revisions.txt
+      - name: Restore exact verified native renderer, without rebuilding
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/Aerennel/telegram-macos/actions/artifacts/17868397933/zip > renderer.zip
+          echo "3567170c453357aa5725424a403d86f64247a759ad6ea1f807ee1098ae250a28  renderer.zip" | sha256sum -c
+          unzip -q renderer.zip -d renderer
+          (cd renderer && sha256sum -c SHA256SUMS && grep -Fx "Loom: $LOOM" provenance.txt && tar xzf LoomDesktop.tar.gz)
+          echo "505fb4967883e7f76e98946f8c0e724d070e0f95346fc808f43274601b0f0b4e  renderer/LoomDesktop/LoomDesktop" | sha256sum -c
+          cp renderer/provenance.txt evidence/renderer-provenance.txt
+      - name: Install native runtime dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get -qq update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config libgl1 xauth xvfb ffmpeg python3-pil
+          test -x renderer/LoomDesktop/LoomDesktop
+      - name: Run independent native render, interactions and baseline comparison
+        run: |
+          set -euo pipefail
+          export TG_ROOT="$PWD/tg" LOOM_BIN="$PWD/renderer/LoomDesktop/LoomDesktop" BASE_DOC="$PWD/before/avatar.constructor.loom" CANDIDATE_DOC="$PWD/after/avatar.constructor.loom" EVIDENCE="$PWD/evidence"
+          xvfb-run -a bash "$PWD/scripts/proof/avatar-ci/run-native-ci.sh"
+      - name: Run real nested sticker and emoji documents at measured child dimensions
+        run: |
+          set -euo pipefail
+          xvfb-run -a /usr/bin/python3 scripts/proof/avatar-ci/verify_avatar_child_pick.py --repo "$PWD/tg" --binary "$PWD/renderer/LoomDesktop/LoomDesktop" --output "$PWD/evidence/children"
+      - name: Verify new sidecar cases fail in the pristine source
+        run: |
+          set -euo pipefail
+          mkdir -p negative
+          cp before/avatar.constructor.loom before/avatar.constructor.mock.json negative/
+          cp after/avatar.constructor.test.loom negative/
+          set +e
+          xvfb-run -a "$PWD/renderer/LoomDesktop/LoomDesktop" --test "$PWD/negative/avatar.constructor.test.loom" --prelude "$PWD/tg/packages/LoomTelegram/Sources/LoomTelegram/Resources/prelude.loom" --strings "$PWD/tg/Telegram-Mac/en.lproj/Localizable.strings" > evidence/negative.txt 2>&1
+          rc=$?
+          set -e
+          cat evidence/negative.txt
+          test "$rc" -ne 0
+          grep -F '7 passed, 5 failed' evidence/negative.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: avatar-native-linux-${{ github.run_attempt }}
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: warn
