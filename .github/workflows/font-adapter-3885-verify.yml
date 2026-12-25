@@ -1,0 +1,301 @@
+name: Font adapter 3885 - exact A/B (fork only)
+on:
+  push:
+    branches:
+      - ci/font-adapter-3885-verify
+
+permissions:
+  contents: read
+
+concurrency:
+  group: font-adapter-3885-verify
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'Aerennel/telegram-macos' && github.ref == 'refs/heads/ci/font-adapter-3885-verify'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            python: python3
+            timeout: 45
+          - runner: windows-latest
+            python: python
+            timeout: 60
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Prepare evidence directory
+        run: >
+          ${{ matrix.python }} -c 'import json,os,pathlib; p=pathlib.Path(os.environ["RUNNER_TEMP"])/"font-adapter-results"; p.mkdir(parents=True,exist_ok=True); (p/"run.json").write_text(json.dumps({k:os.environ.get(k) for k in ("GITHUB_RUN_ID","GITHUB_RUN_ATTEMPT","GITHUB_REF","GITHUB_REPOSITORY","RUNNER_OS","RUNNER_ARCH")},indent=2))'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        id: checkout
+        with:
+          repository: Aerennel/telegram-macos
+          ref: 9aa7a98079fbc168ff2e07e210b1f0b15b06bde3
+          fetch-depth: 2
+          persist-credentials: false
+          path: clean checkout
+          sparse-checkout: |
+            packages/PlatformServices
+            packages/BoundedInflate
+            packages/SwiftMath/Sources/SwiftMath/Resources
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+      - name: Test stock and candidate on this runner
+        if: always() && steps.checkout.outcome == 'success'
+        run: |
+          ${{ matrix.python }} - <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+          import xml.etree.ElementTree as ET
+          
+          ROOT = pathlib.Path(os.environ["GITHUB_WORKSPACE"]) / "clean checkout"
+          TMP = pathlib.Path(os.environ["RUNNER_TEMP"])
+          OUT = TMP / "font-adapter-results"
+          OUT.mkdir(parents=True, exist_ok=True)
+          WINDOWS = os.environ.get("RUNNER_OS") == "Windows"
+          BASE = "8f6248cce3fe4e09ee5f3c325eedf3f7dc10cdda"
+          CANDIDATE = "9aa7a98079fbc168ff2e07e210b1f0b15b06bde3"
+          IMAGE = "swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64"
+          TREES = {
+              BASE: "a5a1ab37bf6eb595dc248578114256625dbb6ea6",
+              CANDIDATE: "b905e9fa85335c11efb789d3d29d5a90d7dbc8d7",
+          }
+          BLOBS = {
+              "packages/PlatformServices/Sources/PlatformLinux/LinuxFonts.swift":
+                  ("c2faa7b7c561e0eef8c6aeeeef87a72e85a5862a", "a4efddf987a14d1a0b0569012501ba2a99209f5a"),
+              "packages/PlatformServices/Sources/PlatformServices/PlatformInstalledFonts.swift":
+                  ("493002628c3053d6bf036f3cdb70b470f7a06078", "9cb6bf8b4bc1870ee139fef45fb83ff528690219"),
+              "packages/PlatformServices/Sources/PlatformWindows/WindowsFonts.swift":
+                  ("853be38cd0fcb73c5943335f25e40ebd0bc99f94", "0014a80766ab46974a7895703d832b9a9e9e45cc"),
+              "packages/PlatformServices/Tests/PlatformLinuxTests/LinuxFontsTests.swift":
+                  ("9199e8f572f0189b644cd414edf7498fa78292d8", "92253729f566c1451c199d18b1b6f24885a8be32"),
+              "packages/PlatformServices/Tests/PlatformWindowsTests/WindowsFontsTests.swift":
+                  ("ca932237294c629cf8bb64c1af3617aba0fa3cf1", "4578d0ddcaee319784295531c56a5b49396955e3"),
+          }
+          FONT = "packages/SwiftMath/Sources/SwiftMath/Resources/latinmodern-math.otf"
+          FONT_SHA = "c95abcba3e4f7ce4861d3cc9666e34c71a9fca9a3efaa9490472b2873de805bc"
+          SOURCES = ["packages/PlatformServices", "packages/BoundedInflate", FONT]
+          LINUX_TESTS = {
+              "testAnEmojiIsOneGlyphOnlyWhenTheFontHasIt",
+              "testEveryNameOfASharedGlyphIsListedInItsReadingOrder",
+              "testTextUsesItsOwnFontAndBorrowsEmoji",
+              "testBothCharacterMapsAnExtendedLookupAndACollectionAreRead",
+              "testTheRegularStyleAndTheFirstFolderWin",
+              "testWithoutFontsTheHeadlessAnswerStays",
+              "testCutAndDamagedFilesAreRefusedOrReadWithinTheirBounds",
+              "testAPageGetsTheFileOfTheFamilyAndStyle",
+          }
+          WINDOWS_TESTS = {
+              "testTheFontsOfTheUserAndOfWindowsAreFound",
+              "testACharacterIsLookedForInTheOtherFontsOfWindows",
+              "testWithoutFontsTheHeadlessAnswerStays",
+              "testAPageGetsTheFileOfTheFontOfWindows",
+              "testAnEmptyFolderIsNotTheRootOfTheDrive",
+              "testAnEndlessFileIsNotRead",
+          }
+          NATIVE_FONT_TEST = "testTheFontsOfThisComputerDrawOneEmojiAsOnePicture"
+          
+          def dump(name, data):
+              (OUT / name).write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          
+          def git(*args):
+              return subprocess.check_output(["git", "-C", str(ROOT), *args], stderr=subprocess.STDOUT).decode("utf-8").strip()
+          
+          def logged(args, path, cwd=None):
+              print("COMMAND:", repr(args), flush=True)
+              with path.open("wb") as file:
+                  file.write((repr(args) + "\n").encode())
+                  file.flush()
+                  try:
+                      with subprocess.Popen(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+                          for chunk in iter(process.stdout.readline, b""):
+                              file.write(chunk)
+                              file.flush()
+                              sys.stdout.buffer.write(chunk)
+                              sys.stdout.buffer.flush()
+                          return process.wait()
+                  except OSError as error:
+                      file.write((str(error) + "\n").encode())
+                      print(error, flush=True)
+                      return 127
+          
+          def assert_source(sha, position):
+              git("checkout", "--detach", sha)
+              if git("rev-parse", "HEAD") != sha or git("rev-parse", "HEAD^{tree}") != TREES[sha]:
+                  raise RuntimeError("source commit or tree mismatch")
+              for path, pair in BLOBS.items():
+                  if git("rev-parse", "HEAD:" + path) != pair[position]:
+                      raise RuntimeError("source blob mismatch: " + path)
+              listing = subprocess.check_output(["git", "-C", str(ROOT), "ls-tree", "-r", "-z", "--name-only", "HEAD", "--", *SOURCES])
+              paths = [os.fsdecode(p) for p in listing.split(b"\0") if p]
+              missing = [p for p in paths if not os.path.lexists(ROOT / p)]
+              if not paths or missing:
+                  raise RuntimeError("incomplete tracked package sources: " + repr(missing))
+              if hashlib.sha256((ROOT / FONT).read_bytes()).hexdigest() != FONT_SHA:
+                  raise RuntimeError("tracked SwiftMath font mismatch")
+              git("diff", "--exit-code", "HEAD", "--", *SOURCES)
+              return {"commit": sha, "tree": TREES[sha], "tracked_files": len(paths), "font_sha256": FONT_SHA}
+          
+          def docker(outdir, command):
+              return ["docker", "run", "--rm", "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}",
+                      "--env", "HOME=/tmp", "--volume", str(ROOT) + ":/src", "--volume", str(outdir) + ":/out",
+                      "--workdir", "/src", IMAGE, *command]
+          
+          def read_reports(directory):
+              cases = {}
+              manifest = {}
+              for framework, filename in [("XCTest", "tests.xml"), ("SwiftTesting", "tests-swift-testing.xml")]:
+                  path = directory / filename
+                  if not path.is_file():
+                      manifest[framework] = {"present": False, "cases": 0}
+                      if framework == "XCTest":
+                          raise RuntimeError("missing XCTest xUnit report")
+                      continue
+                  count = 0
+                  for case in ET.parse(path).iter("testcase"):
+                      cls, name = case.attrib.get("classname", ""), case.attrib.get("name", "")
+                      if not name:
+                          raise RuntimeError("xUnit testcase lacks a name")
+                      key = (framework, cls, name)
+                      if key in cases:
+                          raise RuntimeError("duplicate testcase identity: " + repr(key))
+                      status, details = "pass", None
+                      for tag in ("failure", "error", "skipped"):
+                          child = case.find(tag)
+                          if child is not None:
+                              status = tag
+                              details = child.attrib.get("message") or child.text or ""
+                              break
+                      cases[key] = {"framework": framework, "class": cls, "name": name, "status": status, "details": details}
+                      count += 1
+                  manifest[framework] = {"present": True, "cases": count}
+                  if framework == "XCTest" and not count:
+                      raise RuntimeError("no XCTest cases executed")
+              return cases, manifest
+          
+          def by_class(cases, cls):
+              result = {}
+              for (framework, classname, name), record in cases.items():
+                  if framework == "XCTest" and classname.rsplit(".", 1)[-1] == cls:
+                      short = name.split("(", 1)[0]
+                      if short in result:
+                          raise RuntimeError("duplicate short name in " + cls)
+                      result[short] = record["status"]
+              return result
+          
+          def require_pass(cases, cls, expected):
+              got = by_class(cases, cls)
+              if any(got.get(name) != "pass" for name in expected):
+                  raise RuntimeError(cls + " missing or failing fixture tests: " + repr(got))
+          
+          def variant(label, sha, position):
+              directory = OUT / label
+              directory.mkdir(exist_ok=True)
+              status = {"label": label, "test_exit": None, "build_environment": os.environ.get("RUNNER_OS")}
+              cases, reports = {}, {}
+              try:
+                  status.update(assert_source(sha, position))
+                  flags = ["test", "-c", "release", "-Xswiftc", "-enable-testing",
+                           "--enable-swift-testing", "-j", "3", "--parallel", "--num-workers", "1"]
+                  if WINDOWS:
+                      cmd = ["swift", *flags, "-Xcxx", "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",
+                             "--package-path", str(ROOT / "packages/PlatformServices"),
+                             "--scratch-path", str(TMP / ("font-ab-" + label)),
+                             "--xunit-output", str(directory / "tests.xml")]
+                      version_cmd = ["swift", "--version"]
+                  else:
+                      cmd = docker(directory, ["swift", *flags, "-Xswiftc", "-DTEST_SECURITY_KEY_FIXTURES",
+                                   "--package-path", "/src/packages/PlatformServices", "--scratch-path", "/tmp/build",
+                                   "--xunit-output", "/out/tests.xml"])
+                      version_cmd = docker(directory, ["swift", "--version"])
+                  version_code = logged(version_cmd, directory / "toolchain.log")
+                  if version_code or not re.search(r"Swift version 6\.4\.4\b", (directory / "toolchain.log").read_text(encoding="utf-8", errors="replace")):
+                      raise RuntimeError("exact Swift 6.4.4 is unavailable")
+                  if not WINDOWS:
+                      probe = 'import Glibc; let fd = socket(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0); if fd < 0 { fatalError("AF_UNIX errno \\(errno)") }; _ = close(fd); print("AF_UNIX socket open succeeded")'
+                      status["unix_socket_probe_exit"] = logged(docker(directory, ["swift", "-e", probe]), directory / "unix-socket.log")
+                  status["test_exit"] = logged(cmd, directory / "test.log", cwd=ROOT)
+                  git("diff", "--exit-code", "HEAD", "--", *SOURCES)
+                  cases, reports = read_reports(directory)
+                  status["reports"] = reports
+                  status["counts"] = {state: sum(item["status"] == state for item in cases.values()) for state in ("pass", "failure", "error", "skipped")}
+                  status["total"] = len(cases)
+                  require_pass(cases, "WindowsFontsTests", WINDOWS_TESTS)
+                  if WINDOWS:
+                      native = by_class(cases, "WindowsFontsTests").get(NATIVE_FONT_TEST)
+                      if native not in ("pass", "skipped"):
+                          raise RuntimeError("native Windows installed-font test missing or failing")
+                      status["native_installed_font_test"] = native
+                  else:
+                      require_pass(cases, "LinuxFontsTests", LINUX_TESTS)
+                      handover = by_class(cases, "LinkHandoverTests")
+                      if len(handover) != 11 or set(handover.values()) != {"pass"}:
+                          raise RuntimeError("the complete 11-case LinkHandover suite did not pass")
+                      if status["total"] != 2558:
+                          raise RuntimeError("Linux full-suite case count differs from audited source")
+                      if status["unix_socket_probe_exit"] != 0:
+                          raise RuntimeError("host does not support AF_UNIX sockets")
+              except Exception as error:
+                  status["error"] = repr(error)
+              dump(label + "/status.json", status)
+              dump(label + "/case-identities.json", [cases[key] for key in sorted(cases)])
+              print(json.dumps(status, sort_keys=True), flush=True)
+              return status, cases, reports
+          
+          summary = {"base": BASE, "candidate": CANDIDATE, "runner": os.environ.get("RUNNER_OS"), "success": False}
+          try:
+              if git("rev-parse", CANDIDATE + "^") != BASE:
+                  raise RuntimeError("candidate parent mismatch")
+              if set(git("diff", "--name-only", BASE, CANDIDATE).splitlines()) != set(BLOBS):
+                  raise RuntimeError("unexpected source changes")
+              if not WINDOWS:
+                  rc = logged(["docker", "pull", "--quiet", IMAGE], OUT / "image-pull.log")
+                  if rc:
+                      raise RuntimeError("upstream pinned image unavailable")
+                  if logged(["docker", "image", "inspect", IMAGE], OUT / "image.json"):
+                      raise RuntimeError("cannot inspect pinned image")
+              a, ac, ar = variant("stock", BASE, 0)
+              b, bc, br = variant("candidate", CANDIDATE, 1)
+              summary.update(stock=a, candidate=b,
+                             only_stock=[list(k) for k in sorted(ac.keys() - bc.keys())],
+                             only_candidate=[list(k) for k in sorted(bc.keys() - ac.keys())],
+                             changed_status=[{"id": list(k), "stock": ac[k]["status"], "candidate": bc[k]["status"]} for k in sorted(ac.keys() & bc.keys()) if ac[k]["status"] != bc[k]["status"]],
+                             report_presence_equal={k: v["present"] for k, v in ar.items()} == {k: v["present"] for k, v in br.items()})
+              summary["success"] = bool(ac) and bool(bc) and not a.get("error") and not b.get("error") and all(
+                  item["test_exit"] == 0 and item["counts"]["failure"] == 0 and item["counts"]["error"] == 0 for item in (a, b)
+              ) and not summary["only_stock"] and not summary["only_candidate"] and not summary["changed_status"] and summary["report_presence_equal"]
+          except Exception as error:
+              summary["preflight_error"] = repr(error)
+          finally:
+              dump("comparison.json", summary)
+              hashes = {}
+              for path in sorted(OUT.rglob("*")):
+                  if path.is_file() and path.name != "sha256-manifest.json":
+                      hashes[path.relative_to(OUT).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+              dump("sha256-manifest.json", hashes)
+              print(json.dumps(summary, indent=2, sort_keys=True), flush=True)
+          sys.exit(0 if summary["success"] else 1)
+          PY
+      - name: Upload raw evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: font-adapter-3885-${{ matrix.runner }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/font-adapter-results
+          if-no-files-found: error
+          retention-days: 7
