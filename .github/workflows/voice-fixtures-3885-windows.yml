@@ -1,0 +1,96 @@
+name: MediaRecorder native Windows before and after (fork only)
+'on':
+  push:
+    branches: [ci/voice-fixtures-3885-win]
+    paths: ['.github/workflows/voice-fixtures-3885-windows.yml', 'proof/voice-3885/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: voice-3885-windows-fix
+  cancel-in-progress: false
+
+env:
+  CANDIDATE_SHA: "e4f3129bf8de9d7ca77e8f6158cbfa5eda9cf673"
+  GIT_TERMINAL_PROMPT: '0'
+  PYTHONUNBUFFERED: '1'
+  PYTHONUTF8: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  package:
+    if: github.repository == 'Aerennel/telegram-macos' && github.event.repository.private == false
+    name: Native MediaRecorder (windows-2025)
+    runs-on: windows-2025
+    timeout-minutes: 230
+    steps:
+      - name: Fetch CI-only harness (no write credentials)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: proof/voice-3885
+
+      - name: Install official Swift 6.4.4 without compiler assertions on Windows
+        if: runner.os == 'Windows'
+        uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+          build_arch: amd64
+          installer-args: 'OptionsInstallAssertsToolchain=0 OptionsInstallNoAssertsToolchain=1'
+
+      - name: Stage pinned public engine and real Opus; run both unfiltered suites (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          # Capture the setup action's actual x64 toolchain before MSVC prepends its own tools.
+          # X64 is not guaranteed to use ARM64's Toolchains/6.4.4/usr/bin directory name.
+          $sdk = $env:SDKROOT
+          if (!$sdk -or !(Test-Path -LiteralPath $sdk -PathType Container)) { throw "Swift 6.4.4 SDK missing: $sdk" }
+          $swiftHome = Join-Path $env:LOCALAPPDATA 'Programs\Swift'
+          $choices = @(Get-Command swift.exe -CommandType Application -All -ErrorAction SilentlyContinue | ForEach-Object Source)
+          $choices += @(Get-ChildItem -Path (Join-Path $swiftHome 'Toolchains\*\usr\bin\swift.exe') -File -ErrorAction SilentlyContinue | ForEach-Object FullName)
+          $swift = $null
+          foreach ($choice in ($choices | Select-Object -Unique)) {
+            Write-Host "Installed swift candidate: $choice"
+            if ($choice -match '(?i)[\\/]Toolchains[\\/][^\\/]+\+Asserts[\\/]') { continue }
+            $v = & $choice --version | Out-String
+            if ($v -match 'Swift version 6\.4\.4\s' -and $v -match 'Target:\s*x86_64-.*windows-msvc') { $swift = $choice; break }
+          }
+          if (!$swift) { throw 'Official Swift 6.4.4 x64 not resolved after successful no-assert installer step' }
+          $bin = Split-Path -Parent $swift
+          $driver = Join-Path $bin 'swiftc.exe'
+          if (!(Test-Path -LiteralPath $driver -PathType Leaf)) { throw "swiftc.exe missing beside selected swift.exe: $bin" }
+          $info = (& $driver -print-target-info | Out-String | ConvertFrom-Json)
+          if ($info.target.triple -notmatch '^x86_64-.*windows-msvc') { throw "Wrong Swift target: $($info.target.triple)" }
+          $dirs = @($env:Path -split ';') + @($info.paths.runtimeLibraryPaths)
+          $dirs += @(Get-ChildItem -Path (Join-Path $swiftHome 'Runtimes\*\usr\bin\swiftCore.dll') -File -ErrorAction SilentlyContinue | ForEach-Object DirectoryName)
+          $runtime = $dirs | Where-Object { $_ -and (Test-Path -LiteralPath (Join-Path $_ 'swiftCore.dll') -PathType Leaf) } | Select-Object -First 1
+          if (!$runtime) { throw 'The swiftCore.dll runtime from the official installer was not found' }
+          Write-Host "Resolved swift=$swift runtime=$runtime sdk=$sdk target=$($info.target.triple)"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+          if (!$vs) { throw 'MSVC x64 Build Tools not installed' }
+          $bat = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
+          $changes = & cmd.exe /d /s /c "call `"$bat`" -no_logo -arch=x64 -host_arch=x64 && set"
+          foreach ($line in $changes) {
+            $i = $line.IndexOf('=')
+            if ($i -gt 0) { [Environment]::SetEnvironmentVariable($line.Substring(0,$i), $line.Substring($i+1), 'Process') }
+          }
+          $env:SDKROOT = $sdk
+          $env:Path = "$runtime;$bin;$env:Path"
+          swift --version
+          clang-cl --version
+          Get-Command swift,python,cl,ninja,cmake,rustup | Format-Table Name,Source
+          python -B proof/voice-3885/verify.py
+
+      - name: Save actual stage logs and results even if compilation or tests fail
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: voice-3885-windows-x64
+          path: voice-results/
+          retention-days: 7
+          if-no-files-found: warn
