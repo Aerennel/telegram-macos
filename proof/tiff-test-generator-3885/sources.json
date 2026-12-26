@@ -1,0 +1,46 @@
+{
+  "base": "67c58bfcf9952aa5b749338b3f17c3be7cc6c2c5",
+  "base_tree": "31fe24577354f889e0abe1aa5e5707e135446ff1",
+  "candidate": "c9e629e0aa77592d8b90e18fc8bce651b3cf4c86",
+  "candidate_tree": "c6280b07fc52019573c5a2078efeb793836ee507",
+  "blobs": {
+    "packages/ImageDecodeXPC/Tests/ImageDecodeTIFFTests/ColorProfileTests.swift": [
+      "975ee34a6df4ada6dbde48b99cb068545144004b",
+      "806d31c530586e3d45a009bc3aa27f76be0f2eba"
+    ],
+    "packages/ImageDecodeXPC/Tests/ImageDecodeTIFFTests/PhotoshopPictureTests.swift": [
+      "d60710ce1d94a1eae7a29f69042f78d9953f195d",
+      "0beca8c3a8d12e392dc5e1b37d130ecabdf740a5"
+    ],
+    "packages/ImageDecodeXPC/Tests/ImageDecodeTIFFTests/TIFFFloatYCbCrTests.swift": [
+      "c447f7b0b6f4b842f2828c735613b30dd5bb7855",
+      "cb7e7a15b7af9f20324eee1b08103dc64381cd18"
+    ],
+    "packages/ImageDecodeXPC/Tests/ImageDecodeTIFFTests/TIFFPictureTests.swift": [
+      "a4c24e9ff3ba2db4128f05e750516fcec7057800",
+      "0f6b63525af163b92249da8de8f1c8c5dfcc2dca"
+    ],
+    "packages/ImageDecodeXPC/Tests/ImageDecodeTIFFTests/WindowsBitmapTests.swift": [
+      "a26ee249aef76853113a8c4ef05c3f91f7bcdc6b",
+      "74a95a8212821e83f78c26e73f26c9231c403d81"
+    ],
+    "packages/ImageDecodeXPC/Tests/ImageDecodeTIFFTests/DamageTestRandom.swift": [
+      null,
+      "f56d3106fb026db1aa6372aade12c218b1b864c0"
+    ],
+    "tools/lint-swift-size.baseline.json": [
+      "c6a145d84bdd30ec96fe09aca127d165c9d2aa9e",
+      "098a8c019f0f3b484a91b78dade17e9a04ce1740"
+    ]
+  },
+  "unchanged": {
+    "packages/ImageDecodeXPC/Tests/ImageDecodeTIFFTests/CMYKProfileTests.swift": "d66605c5a48e4aef9b4bc4a1ea6638b8a7605eed",
+    "packages/ImageDecodeXPC/Tests/ImageDecodeTIFFTests/PhotoshopWriter.swift": "081018a7bc263bd5cd20a64cb868807b9141059e",
+    "packages/ImageDecodeXPC/Tests/ImageDecodeTIFFTests/ProfileWriter.swift": "d73657bdc3f3b30481b14997bf744685e3ceac67",
+    "packages/ImageDecodeXPC/Tests/ImageDecodeTIFFTests/TIFFSample.swift": "5ff728c3d52cc1fabc81cd818ef0efa9fa08d33c",
+    "packages/ImageDecodeXPC/Tests/ImageDecodeTIFFTests/TIFFWriter.swift": "50a2fd781e8928b7950a1ab229f53643f8cbaf43",
+    "tools/test-linux-parsers": "c4605d79bf8ca3bcc6df35e6639374290e877b10",
+    "packages/ImageDecodeXPC/Package.swift": "b6adbbdc35a0814970811a13a7fa5292714da644",
+    "packages/BoundedInflate/Package.swift": "620b656b9abb7bd0008296723492046279eec0ac"
+  }
+}
