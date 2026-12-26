@@ -1,0 +1,36 @@
+{
+  "base": "add7deccb0ef17d3c969a98f98c650dfcec565b4",
+  "base_tree": "30f279c82085c762c8a79a5e8eebaf1a2c1938ac",
+  "candidate": "53818134f655580a54a9d146683581fb325740ef",
+  "candidate_tree": "400e5a67672b5108c855aedb4dbc33ae95a042b6",
+  "blobs": {
+    "packages/HiddenChats/Tests/HiddenSpaceTests/HiddenSpaceGateTests.swift": [
+      "8c4ec80bd921569a8d9494bcd229cee91d7476a4",
+      "81533c51998be6034392f85a9ed89cdb966372cc"
+    ],
+    "packages/HiddenChats/Tests/HiddenSpaceTests/HiddenSpaceKnownAnswerTests.swift": [
+      "1f3d1a68f8f37e9a8fb4e64f1c1faf94a4fb2024",
+      "42446ac0dcb8ca96c469ca1833f371d1788dcad8"
+    ],
+    "packages/HiddenChats/Tests/HiddenSpaceTests/HiddenSpaceSealedTests.swift": [
+      "451d5836a01795446c2809b5c57d44f427dbbf2c",
+      "486dc410c36f72507f15fdc44b2e4378be7dad86"
+    ],
+    "packages/HiddenChats/Tests/HiddenSpaceTests/HiddenSpaceStoreTests.swift": [
+      "c2bdb8137beb0234916b12e230241e72c791181d",
+      "237cf1c0fe33df1f28c9d5ca2a480d52ee37478d"
+    ],
+    "packages/HiddenChats/Tests/HiddenSpaceTests/HiddenSpaceTestCase.swift": [
+      null,
+      "a3b324937e317950263abca3ed4c877b860e11be"
+    ],
+    "packages/HiddenChats/Tests/HiddenSpaceTests/HiddenSpaceUniformSlotsTests.swift": [
+      "4e2a0549b452b87dcc18cc9cb737cc9aa96e40ef",
+      "315b2d9920961260d9076f72d12c2fecbe5b3612"
+    ],
+    "tools/lint-swift-size.baseline.json": [
+      "1ebccaf11d4c513135a15ebf106f1773f81edd8c",
+      "1791e3375f060604a4bf13c1aaad9826af8bf824"
+    ]
+  }
+}
