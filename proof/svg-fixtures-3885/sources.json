@@ -1,0 +1,32 @@
+{
+  "base": "4ba7e7f015b7503876685db6105d2f0acc0b3462",
+  "base_tree": "ffb54a41d03f45718b1ce389b07543daaded57d7",
+  "candidate": "c6e92bc535b06e06be33a7f5f6684a57d13fd491",
+  "candidate_tree": "7a2caf92e385dc1743bc0ff6398b2ae1e557477c",
+  "blobs": {
+    "packages/Svg/Tests/SvgTests/SvgColorPictureTests.swift": [
+      "f64e66b6feda64b5cff82e69ccc5852d48816236",
+      "256b1c362d312409fb18ecafee410c3efdc0743a"
+    ],
+    "packages/Svg/Tests/SvgTests/SvgEffectTests.swift": [
+      "761eaefd2c5a0ebf474bc638f507daadfd951e3e",
+      "59ffafcb34583608096c7abe370ebae0308dba31"
+    ],
+    "packages/Svg/Tests/SvgTests/SvgLettersTests.swift": [
+      "6c3a3eacf302efa17f075541c26e9d5ee2d125d8",
+      "574d7699c1a5c9fb4e1ddf5b9745d152770b8936"
+    ],
+    "packages/Svg/Tests/SvgTests/SvgMarkersTests.swift": [
+      "96ace24e9e8578bf0084e666be012df2a2a165a3",
+      "99808c8a7f790407884910195acddf84a48616fa"
+    ],
+    "packages/Svg/Tests/SvgTests/SvgPixelTestCase.swift": [
+      null,
+      "dc0ca3933c2dbe57bd68e9564fef5fa6f79d9f96"
+    ],
+    "tools/lint-swift-size.baseline.json": [
+      "7e0f299beae6706d2336778d0724d3d654a58f71",
+      "1ebccaf11d4c513135a15ebf106f1773f81edd8c"
+    ]
+  }
+}
