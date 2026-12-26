@@ -1,0 +1,39 @@
+{
+  "base": "dadb827191fde3658b1cc7d2c677cee3ec210c5f",
+  "base_tree": "d9b6c4661b4683d719dccd1fd8a69e16bf2c44fb",
+  "candidate": "c14889e58f95a70af9a18198266528ab007bd61c",
+  "candidate_tree": "1206c8544e8d88984b946f5718fb4d956e50bfef",
+  "blobs": {
+    "packages/BoundedInflate/Tests/ContentDigestTests/AES256BlockChainTests.swift": [
+      "d7ba2777b799accaa2052506c506d17837042f9c",
+      "a1c8432288e833d3b565ffb3bf2b1c2d0e7d8c99"
+    ],
+    "packages/BoundedInflate/Tests/ContentDigestTests/KeyAgreementTests.swift": [
+      "731b91aae8d66a5d02b509eb77bdbdb0f27c9469",
+      "346309341d96086d357fb6f1bd0b6805f93e3b35"
+    ],
+    "packages/BoundedInflate/Tests/ContentDigestTests/P256KeyAgreementTests.swift": [
+      "436988213af7c881fea188c7e08431e5d9614c5b",
+      "02da60e691a895a288c6905db66a3027ad8bf655"
+    ],
+    "tools/lint-swift-size.baseline.json": [
+      "4cf0dc87cebddac563d789c49ecfa4261bcc01e5",
+      "34ae9538ceeddac912d157e7b638daabba4357e4"
+    ],
+    "packages/BoundedInflate/Tests/ContentDigestTests/HexTestVector.swift": [
+      null,
+      "6f574c3e11754a3b58de9080d4f1acbf5f060f30"
+    ]
+  },
+  "unchanged": {
+    "packages/BoundedInflate/Tests/ContentDigestTests/AES256Tests.swift": "373389d136080431328de8af2769b794f3870943",
+    "packages/BoundedInflate/Tests/ContentDigestTests/Curve25519ArithmeticTests.swift": "4121c4e591a01bfbd6ce6369bc28796c674ea170",
+    "packages/BoundedInflate/Tests/ContentDigestTests/Ed25519Tests.swift": "db600e840c5de7ebad013ea015e3b6c02f3c73b0",
+    "packages/BoundedInflate/Tests/ContentDigestTests/HMACSHA512Tests.swift": "c569bd4341197e7a8bfe9d1ac10bd1a27c8e6b38",
+    "packages/BoundedInflate/Tests/ContentDigestTests/SHA256DigestTests.swift": "9f78aff17a43ea61f30bbe990c5896c29641c165",
+    "packages/BoundedInflate/Tests/ContentDigestTests/SHA256MACTests.swift": "e5d49111ffb25457c32156ba1f001a61fa85bee2",
+    "packages/BoundedInflate/Tests/ContentDigestTests/SHA512DigestTests.swift": "59d2f3a89675478bd5954c0e5b6170056c1fe738",
+    "tools/test-linux-parsers": "c4605d79bf8ca3bcc6df35e6639374290e877b10",
+    "packages/BoundedInflate/Package.swift": "620b656b9abb7bd0008296723492046279eec0ac"
+  }
+}
