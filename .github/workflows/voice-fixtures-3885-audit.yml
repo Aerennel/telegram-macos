@@ -1,0 +1,36 @@
+name: Replay immutable Linux MediaRecorder XCTest evidence (fork only)
+'on':
+  push:
+    branches: [ci/voice-fixtures-3885-audit]
+    paths: ['.github/workflows/voice-fixtures-3885-audit.yml', 'proof/voice-3885/replay.py']
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  audit:
+    if: github.repository == 'Aerennel/telegram-macos' && github.event.repository.private == false
+    name: Audit 128 paired original Linux XCTest records (no rebuild)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: proof/voice-3885
+      - name: Fetch digest-pinned original job artifact without rebuilding or rerunning a test
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/Aerennel/telegram-macos/actions/artifacts/17894584307/zip > "$RUNNER_TEMP/voice-linux.zip"
+          echo "8427f4cb544569fabc93d466f48763d2c3b276a928cc0fd869f490a613b4911d  $RUNNER_TEMP/voice-linux.zip" | sha256sum --check
+      - name: Require 128 named starts and 128 named passes from each original run
+        run: python3 -B proof/voice-3885/replay.py "$RUNNER_TEMP/voice-linux.zip" --output "$RUNNER_TEMP/linux-audit.json"
+      - name: Retain derived audit (original logs remain in their original run)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: voice-3885-linux-audit
+          path: ${{ runner.temp }}/linux-audit.json
+          retention-days: 7
+          if-no-files-found: error
