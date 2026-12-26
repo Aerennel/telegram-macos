@@ -168,9 +168,9 @@ def compilation(argv,scratch):
 def events(lines,scratch=None):
     out={"hit":set(),"miss":set(),"objects":set(),"cache_sources":set(),"scoped_misses":set(),"scoped_replayed":set(),
          "cache_commands":0,"generic_hits":0,"generic_misses":0,"scoped_swb_hits":0,
-         "scoped_swb_replays":set(),"scoped_miss_cmds":set(),"_argv":{},
+         "scoped_swb_replays":set(),"scoped_swb_outputs":set(),"scoped_miss_cmds":set(),"_argv":{},
          "literal_log_markers":{"SwiftCompile":0,"SwiftEmitModule":0,"Ld":0},"time":None}
-    scope={}; keys={}; command=None; result=None
+    scope={}; keys={}; outputs={}; command=None; result=None
     for line in lines:
         plain=SGR.sub("",line)
         # The frontend emits a separate ANSI reset-only line after diagnostics. Preserve
@@ -193,6 +193,8 @@ def events(lines,scratch=None):
             dest,cid=match.groups()
             out["objects"].add((dest,cid))
             for src,obj in scope.items():
+                if dest==obj and result is None:
+                    outputs.setdefault(src,[]).append(cid)
                 if dest==obj and len(keys.get(src,()))==1:
                     key=next(iter(keys[src]))
                     out["scoped_replayed"].add((src,key,obj,cid))
@@ -205,19 +207,28 @@ def events(lines,scratch=None):
                 # opposite/duplicate marker in the same scope makes it ambiguous.
                 if result is not None:
                     out["scoped_swb_replays"]={r for r in out["scoped_swb_replays"] if r[2]!=command}
-                    scope={};keys={};command=None;result=None
+                    out["scoped_swb_outputs"]={r for r in out["scoped_swb_outputs"] if r[2]!=command}
+                    scope={};keys={};outputs={};command=None;result=None
                 else:
                     result=s
                     if s=="Cache hit":
                         out["scoped_swb_hits"]+=1
                         out["scoped_swb_replays"].update((src,obj,command) for src,obj in scope.items())
+                        # SwiftBuild 6.4.4 prints replayed output IDs before the task hit.
+                        # One unambiguous exact object ID in that same command is required.
+                        for src,ids in outputs.items():
+                            if len(ids)==1 and re.fullmatch(r"llvmcas://[0-9a-f]{64}",ids[0]):
+                                out["scoped_swb_outputs"].add((src,scope[src],command,ids[0]))
             # This message is also emitted before invoking a missed frontend. It is
             # deliberately NOT keyed output-replay evidence and cannot open a scope.
             continue
         # Any new task, command, progress header, unexplained output, or blank line
         # ends the old association. This is intentionally conservative about log formats.
-        scope={};keys={};command=None;result=None
-        if re.search(r"(?<![\w-])-cache-compile-job(?![\w-])",s):
+        scope={};keys={};outputs={};command=None;result=None
+        # SwiftBuild can interleave status prose and argv on one physical line. Only
+        # shell-parse a line beginning with a supported compiler executable token;
+        # a malformed genuine compiler command still stops rather than opening a scope.
+        if re.match(r"(?:/usr/bin/)?(?:swift-frontend|swiftc)(?=\s|$)",s) and re.search(r"(?<![\w-])-cache-compile-job(?![\w-])",s):
             tokens=shlex.split(s)
             if tokens and PurePosixPath(tokens[0]).name in ("swiftc","swift-frontend") and "-cache-compile-job" in tokens:
                 argv=[t for t in tokens if t not in ("-Xfrontend","-Xclang")]
@@ -230,6 +241,7 @@ def events(lines,scratch=None):
                     if command in out["_argv"]:
                         # Repeated target job command text is insufficient to identify one replay.
                         out["scoped_swb_replays"]={r for r in out["scoped_swb_replays"] if r[2]!=command}
+                        out["scoped_swb_outputs"]={r for r in out["scoped_swb_outputs"] if r[2]!=command}
                         scope={};command=None;continue
                     out["_argv"][command]=tokens
                     out["cache_sources"].update(scope)
@@ -405,7 +417,8 @@ def candidate_swb(seed, consumer, app, scratch):
     proved=[]
     for src,key,dest,cmd in sorted(seed["scoped_miss_cmds"]):
         if (src,dest,cmd) not in consumer["scoped_swb_replays"] or any(m==src for m,_ in consumer["miss"]): continue
-        if not re.fullmatch(r"llvmcas://[0-9a-f]{64}",key): continue
+        ids=[cid for f,obj,cmd_id,cid in consumer["scoped_swb_outputs"] if (f,obj,cmd_id)==(src,dest,cmd)]
+        if len(ids)!=1 or not re.fullmatch(r"llvmcas://[0-9a-f]{64}",key): continue
         source=app/src.removeprefix(SOURCE)
         if not target_source(src) or not source.resolve().is_relative_to((app/ROOT).resolve()) or not source.is_file(): continue
         if sum(1 for _ in (app/ROOT).rglob(source.name))!=1: continue
@@ -415,8 +428,8 @@ def candidate_swb(seed, consumer, app, scratch):
             if f.read(4)!=b"\x7fELF": continue
         d=digest(local)
         if seed["produced_objects"].get(dest)==d and seed["_argv"].get(cmd)==consumer["_argv"].get(cmd):
-            proved.append({"source":src,"key":key,"object":dest,"argv_sha256":cmd,"object_sha256":d,
-                           "kind":"swb task hit + independently derived key and validated seed action"})
+            proved.append({"source":src,"key":key,"object":dest,"argv_sha256":cmd,"object_sha256":d,"replayed_object_cas_id":ids[0],
+                           "kind":"swb task hit + explicit object ID + independently derived key and validated seed action"})
     return proved
 def verify_key_tool(log, p):
     s="".join(lines(log))
@@ -606,6 +619,16 @@ def selftest():
             return events([command,f"remark: cache {state} for input file '{src}': key 'k'",
                            f"remark: replay output file '{out}': id 'abc'"])
         seed=ev("miss"); seed["produced_objects"]=producer_objects(seed,b)
+        status="Discovering Swift tasks after 'Compiling Example.swift ... "+command
+        need(not events([status])["cache_commands"],"interleaved status line opened a compiler scope")
+        cmd_id=next(iter(seed["_argv"]))
+        cid="llvmcas://"+"a"*64
+        msg=f"remark: replay output file '{dest}': id '{cid}'"
+        need(events([command,msg,"Cache hit"])["scoped_swb_outputs"]=={(src,dest,cmd_id,cid)},"no scoped object ID")
+        for malformed in [[command,status,msg,"Cache hit"],[command,msg,msg,"Cache hit"],
+                          [command,"Cache hit",msg],[command,msg,"Cache hit","Cache miss"],
+                          [command,msg,"Cache hit",command]]:
+            need(not events(malformed)["scoped_swb_outputs"],"ambiguous SWB object ID accepted")
         need(len(replay(seed,ev("hit"),app,b))==1,"positive parser control")
         for flag in [chr(39)+"-scanner-prefix-map"+chr(39), chr(34)+"-debug-prefix-map=/x=/y"+chr(34)]:
             try: events([command+" "+flag])
