@@ -116,6 +116,7 @@ def restore(app, orig):
 # Require producer miss + consumer hit on the same unique real source/key, and a materialized
 # object for that source/target explicitly reported as replayed. Never infer from Clang or
 # from aggregate SwiftBuild counters if this command did not expose per-source provenance.
+SGR = re.compile(r"\x1b\[[0-9;]*m") # actual Swift 6.4.4 cold trace formatting
 LOC = r"(?:(?:<unknown>|/[^\n]+?):\d+(?::\d+)?:\s*)?"
 KEY = re.compile(LOC+r"remark: cache (hit|miss) for input file '([^'\n]+)': key '([^'\s]+)'\s*$")
 OBJ = re.compile(LOC+r"remark: replay output file '([^'\n]+)': id '([^'\s]+)'\s*$")
@@ -167,17 +168,24 @@ def compilation(argv,scratch):
 def events(lines,scratch=None):
     out={"hit":set(),"miss":set(),"objects":set(),"cache_sources":set(),"scoped_misses":set(),"scoped_replayed":set(),
          "cache_commands":0,"generic_hits":0,"generic_misses":0,"scoped_swb_hits":0,
-         "steps":{"SwiftCompile":0,"SwiftEmitModule":0,"Ld":0},"time":None}
-    scope={}; keys={}
+         "scoped_swb_replays":set(),"scoped_miss_cmds":set(),"_argv":{},
+         "literal_log_markers":{"SwiftCompile":0,"SwiftEmitModule":0,"Ld":0},"time":None}
+    scope={}; keys={}; command=None; result=None
     for line in lines:
-        s=line.strip()
+        plain=SGR.sub("",line)
+        # The frontend emits a separate ANSI reset-only line after diagnostics. Preserve
+        # a proven task boundary only across that color control, never a real blank line.
+        if SGR.search(line) and not plain.strip(): continue
+        s=plain.strip()
         need("cache replay failed:" not in s.lower() and not MAPPED.search(s),"replay failure or prefix remapping in raw log")
         match=KEY.fullmatch(s)
         if match:
             state,src,key=match.groups()
             if target_source(src): out[state].add((src,key))
             if src in scope:
-                if state=="miss": out["scoped_misses"].add((src,key,scope[src]))
+                if state=="miss":
+                    out["scoped_misses"].add((src,key,scope[src]))
+                    out["scoped_miss_cmds"].add((src,key,scope[src],command))
                 else: keys.setdefault(src,set()).add(key)
             continue
         match=OBJ.fullmatch(s)
@@ -191,13 +199,24 @@ def events(lines,scratch=None):
             continue
         if s in ("Cache hit","Cache miss"):
             out["generic_hits" if s=="Cache hit" else "generic_misses"]+=1
-            if s=="Cache hit" and scope: out["scoped_swb_hits"]+=1
+            if scope:
+                # Verified tagged SWB performs object replay and only then prints Cache hit.
+                # This is task-level (not key-level) evidence. A subsequent identical
+                # opposite/duplicate marker in the same scope makes it ambiguous.
+                if result is not None:
+                    out["scoped_swb_replays"]={r for r in out["scoped_swb_replays"] if r[2]!=command}
+                    scope={};keys={};command=None;result=None
+                else:
+                    result=s
+                    if s=="Cache hit":
+                        out["scoped_swb_hits"]+=1
+                        out["scoped_swb_replays"].update((src,obj,command) for src,obj in scope.items())
             # This message is also emitted before invoking a missed frontend. It is
             # deliberately NOT keyed output-replay evidence and cannot open a scope.
             continue
         # Any new task, command, progress header, unexplained output, or blank line
         # ends the old association. This is intentionally conservative about log formats.
-        scope={};keys={}
+        scope={};keys={};command=None;result=None
         if re.search(r"(?<![\w-])-cache-compile-job(?![\w-])",s):
             tokens=shlex.split(s)
             if tokens and PurePosixPath(tokens[0]).name in ("swiftc","swift-frontend") and "-cache-compile-job" in tokens:
@@ -206,10 +225,17 @@ def events(lines,scratch=None):
                 need(paths and set(paths)=={"/work/cas/builtin"},"cache-bearing Swift command not bound to mounted builtin CAS")
                 scope=compilation(argv,scratch)
                 if scope:
+                    # Fingerprint exact physical frontend argv, no path or option normalization.
+                    command=sha(json.dumps(tokens,separators=(",",":")).encode())
+                    if command in out["_argv"]:
+                        # Repeated target job command text is insufficient to identify one replay.
+                        out["scoped_swb_replays"]={r for r in out["scoped_swb_replays"] if r[2]!=command}
+                        scope={};command=None;continue
+                    out["_argv"][command]=tokens
                     out["cache_sources"].update(scope)
                     out["cache_commands"]+=1
-        for op in out["steps"]:
-            if re.match(r"^"+op+r"\s",s): out["steps"][op]+=1
+        for op in out["literal_log_markers"]:
+            if re.match(r"^"+op+r"\s",s): out["literal_log_markers"][op]+=1
         timing=TIMER.fullmatch(s)
         if timing:
             need(out["time"] is None,"ambiguous build timing")
@@ -221,9 +247,9 @@ def target_object(path):
     parts=path.parts
     for i in range(len(parts)-1,0,-1):
         if parts[i] in ("Objects","Objects-normal"):
-            return parts[i-1]=="LoomTelegram.build" and len(parts)-i in (2,3) and not any(p.endswith(".build") for p in parts[i+1:])
+            return parts[i-1] in ("LoomTelegram.build","LoomTelegram-t.build") and len(parts)-i in (2,3) and not any(p.endswith(".build") for p in parts[i+1:])
     return False
-def replay(seed, consumer, app, scratch):
+def replay(seed, consumer, app, scratch, require_direct=True):
     need(seed["cache_commands"] and consumer["cache_commands"],"cannot attribute compiler commands to mounted CAS; inconclusive")
     proved=[]
     for src,key,dest,cid in sorted(consumer["scoped_replayed"]):
@@ -238,7 +264,7 @@ def replay(seed, consumer, app, scratch):
         file_sha=digest(local)
         if seed["produced_objects"].get(dest)==file_sha:
             proved.append({"source":src,"key":key,"object":dest,"id":cid,"object_sha256":file_sha})
-    need(proved,"no attributable materialized LoomTelegram Swift object replay across independent checkouts; no timings qualify")
+    if require_direct: need(proved,"no attributable materialized LoomTelegram Swift object replay across independent checkouts; no timings qualify")
     return proved
 def producer_objects(ev,scratch):
     objects={}
@@ -250,7 +276,7 @@ def producer_objects(ev,scratch):
         objects[dest]=digest(file)
     return objects
 def summarize_event(ev):
-    return {k:sorted(v) if isinstance(v,set) else v for k,v in ev.items()}
+    return {k:sorted(v) if isinstance(v,set) else v for k,v in ev.items() if not k.startswith("_")}
 
 VERSION_CHECK = r"""
 set -euo pipefail
@@ -356,6 +382,76 @@ def native(label,app,scratch,cas,script,args=(),limit=600):
     return keep
 def lines(log):
     with gzip.open(log,"rt",encoding="utf-8",errors="replace") as f: yield from f
+
+KEY_TOOL = r"""
+set -euo pipefail
+cd /work/app/packages
+tool="$(command -v swift-cache-tool)"
+sha256sum "$(readlink -f "$tool")"
+# Verify the prior action AND all its cached objects in a pristine *copy* of
+# the seed CAS, before letting key derivation add even lookup metadata.
+"$tool" -cache-tool-action validate-outputs -cas-path /work/cas/builtin /work/build/qa-seed-keys.json
+echo QA_SEED_ACTION_VALIDATED
+# Derive the keys from exactly the emitted candidate compiler argv, as data.
+# Do not execute that argv as a compiler command.
+"$tool" -cache-tool-action print-output-keys -cas-path /work/cas/builtin -- "$@" >/work/build/qa-derived-keys.json
+printf 'QA_DERIVED_KEYS_BEGIN\n'; cat /work/build/qa-derived-keys.json; printf '\nQA_DERIVED_KEYS_END\n'
+"""
+def candidate_swb(seed, consumer, app, scratch):
+    # The pinned SwiftBuild compiler task emits its exact frontend argv and bare Cache hit
+    # only after replayCachedCommandImpl successfully materializes all job outputs. That
+    # is still not an explicit primary key. Link the same exact argv, primary source and
+    # object path to a seed miss, then independently derive/validate the key.
+    proved=[]
+    for src,key,dest,cmd in sorted(seed["scoped_miss_cmds"]):
+        if (src,dest,cmd) not in consumer["scoped_swb_replays"] or any(m==src for m,_ in consumer["miss"]): continue
+        if not re.fullmatch(r"llvmcas://[0-9a-f]{64}",key): continue
+        source=app/src.removeprefix(SOURCE)
+        if not target_source(src) or not source.resolve().is_relative_to((app/ROOT).resolve()) or not source.is_file(): continue
+        if sum(1 for _ in (app/ROOT).rglob(source.name))!=1: continue
+        local=scratch/PurePosixPath(dest).relative_to("/work/build")
+        if not local.resolve().is_relative_to(scratch.resolve()) or not local.is_file(): continue
+        with local.open("rb") as f:
+            if f.read(4)!=b"\x7fELF": continue
+        d=digest(local)
+        if seed["produced_objects"].get(dest)==d and seed["_argv"].get(cmd)==consumer["_argv"].get(cmd):
+            proved.append({"source":src,"key":key,"object":dest,"argv_sha256":cmd,"object_sha256":d,
+                           "kind":"swb task hit + independently derived key and validated seed action"})
+    return proved
+def verify_key_tool(log, p):
+    s="".join(lines(log))
+    need(s.count("QA_SEED_ACTION_VALIDATED\n")==1,"untouched seed action validation missing")
+    m=re.findall(r"^QA_DERIVED_KEYS_BEGIN\n(.*?)\nQA_DERIVED_KEYS_END$",s,re.M|re.S)
+    need(len(m)==1,"no unambiguous cache-tool key inventory")
+    rows=json.loads(m[0])
+    need(isinstance(rows,list),"invalid cache-tool output inventory")
+    entries=[r for r in rows if isinstance(r,dict) and r.get("Input")==p["source"]]
+    need(len(entries)==1 and entries[0].get("CacheKey")==p["key"],"candidate key differs from observed producer miss")
+    outputs=entries[0].get("Outputs")
+    need(isinstance(outputs,list) and any(isinstance(v,dict) and v.get("Kind")=="object" and v.get("Path")==p["object"] for v in outputs),"derived key does not identify the exact replayed object")
+    need(sum(1 for v in outputs if isinstance(v,dict) and v.get("Kind")=="object")==1,"ambiguous derived object")
+def corroborated_swb(label,seed,consumer,app,scratch,pristine,expected):
+    candidates=candidate_swb(seed,consumer,app,scratch)
+    need(candidates,"no matching same-task SwiftBuild replay; no qualified benchmark")
+    # Keep one deterministic witness per clean warm arm; any verifier failure is
+    # inconclusive, never an invitation to accept an arbitrary global cache hit.
+    p=candidates[0]
+    argv=consumer["_argv"][p["argv_sha256"]]
+    need(argv[0]=="/usr/bin/swift-frontend","unexpected frontend executable path")
+    proof=scratch.parent/("proof-cas-"+label);proof.mkdir()
+    try:
+        sp.run(["cp","-a","--reflink=auto",str(pristine/"builtin"),str(proof/"builtin")],check=True,timeout=180)
+        need(inputs(proof/"builtin")==expected and inputs(pristine/"builtin")==expected,"verifier CAS not identical to immutable seed")
+        (scratch/"qa-seed-keys.json").write_text(json.dumps([{"Input":p["source"],"CacheKey":p["key"],"Outputs":[{"Kind":"object","Path":p["object"]}]}]))
+        log=native(label+"-key-tool",app,scratch,proof,KEY_TOOL,argv,limit=120)
+        verify_key_tool(log,p)
+        need(digest(scratch/PurePosixPath(p["object"]).relative_to("/work/build"))==p["object_sha256"],"key verifier changed native output")
+        need(inputs(pristine/"builtin")==expected,"immutable producer CAS changed during verification")
+        return [p]
+    finally:
+        shutil.rmtree(proof)
+
+
 def stocktests(log):
     found=[]
     for s in lines(log):
@@ -443,7 +539,9 @@ def run():
                     save()
                     if item=="clean":
                         if seeded:
-                            rec["proven_replays"]=replay(seed_events,ev,app,scratch)
+                            rec["proven_replays"]=replay(seed_events,ev,app,scratch,require_direct=False)
+                            if not rec["proven_replays"]:
+                                rec["proven_replays"]=corroborated_swb(label,seed_events,ev,app,scratch,shared,seed_id)
                         else:
                             need(ev["cache_commands"] and {f for f,_ in ev["miss"]} & ev["cache_sources"] and ev["produced_objects"] and (store/"builtin").is_dir(),"empty-CAS target misses/materialized outputs with matching Swift target/source provenance not demonstrated")
                         if name=="producer":
