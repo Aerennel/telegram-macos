@@ -1,0 +1,83 @@
+name: LoomTelegram same-path Swift cache diagnostic
+on:
+  push:
+    branches: [qa/shared-cache-same-path-4163]
+    paths:
+      - .github/workflows/shared-cache-4163.yml
+      - qa/shared-cache-4163.py
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    if: github.event_name == 'push' && github.repository == 'Aerennel/telegram-macos' && github.event.repository.fork == true && github.event.repository.private == false && github.ref == 'refs/heads/qa/shared-cache-same-path-4163'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 130
+    steps:
+      - name: Get this exact fork-only driver (no credentials persisted)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: driver
+          sparse-checkout: qa
+          persist-credentials: false
+          set-safe-directory: false
+      - name: Producer app
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: TelegramMessenger/telegram-macos
+          ref: 99dc5cf6743a3f6d08cb2a173b167b655b853b4d
+          path: seed
+          persist-credentials: false
+          set-safe-directory: false
+          sparse-checkout: |
+            packages/LoomTelegram
+            packages/NumberPluralization
+            packages/Strings
+            packages/PlatformServices
+            packages/BoundedInflate
+            packages/Loom
+      - name: Producer Loom
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: TelegramMessenger/Loom
+          ref: fb400507b4e70264100d06f407308a78361f4046
+          path: seed/packages/Loom
+          persist-credentials: false
+          set-safe-directory: false
+      - name: Independent consumer app
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: TelegramMessenger/telegram-macos
+          ref: 99dc5cf6743a3f6d08cb2a173b167b655b853b4d
+          path: client
+          persist-credentials: false
+          set-safe-directory: false
+          sparse-checkout: |
+            packages/LoomTelegram
+            packages/NumberPluralization
+            packages/Strings
+            packages/PlatformServices
+            packages/BoundedInflate
+            packages/Loom
+      - name: Consumer Loom
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: TelegramMessenger/Loom
+          ref: fb400507b4e70264100d06f407308a78361f4046
+          path: client/packages/Loom
+          persist-credentials: false
+          set-safe-directory: false
+      - name: Qualify real replay before collecting matched Debug samples
+        run: python3 -IB driver/qa/shared-cache-4163.py
+      - name: Upload diagnostics only (no CAS, binaries, or source)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: loomtelegram-same-path-evidence
+          path: |
+            evidence/report.json
+            evidence/runner.txt
+            evidence/*.log.gz
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 0
