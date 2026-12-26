@@ -1,0 +1,134 @@
+name: LiveCaptions current portable A/B (fork only)
+'on':
+  push:
+    branches: [ci/live-caption-fixtures-3885-current]
+    paths: ['.github/workflows/live-caption-fixtures-3885-current.yml', 'proof/livecaptions-3885-current/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: live-caption-fixtures-3885-current
+  cancel-in-progress: false
+
+env:
+  GIT_TERMINAL_PROMPT: '0'
+  PYTHONUNBUFFERED: '1'
+  PYTHONUTF8: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  portable:
+    if: github.repository == 'Aerennel/telegram-macos' && github.event.repository.private == false
+    name: Native portable LiveCaptions (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 100
+    steps:
+      - name: Fetch CI-only harness without persistent credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: proof/livecaptions-3885-current
+
+      - name: Install signed official Swift 6.4.4 on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p captions-results
+          d=$(mktemp -d "$RUNNER_TEMP/captions-swift.XXXXXX")
+          mkdir -m700 "$d/gpg"
+          url='https://download.swift.org/swift-6.4.4-release/ubuntu2404/swift-6.4.4-RELEASE/swift-6.4.4-RELEASE-ubuntu24.04.tar.gz'
+          # The vendored signature is byte-for-byte "$url.sig". The one-key public certificate is
+          # from https://www.swift.org/keys/all-keys.asc; merged current self-signature expires 2028-10-11.
+          key='proof/livecaptions-3885-current/swift-6x-release.asc'
+          sig='proof/livecaptions-3885-current/swift-6.4.4-ubuntu24.04.tar.gz.sig'
+          curl -fsSL --retry 3 "$url" -o "$d/swift.tar.gz"
+          {
+            echo "6310f9267c7f889a83cb0498dcd647c675586e5327b77d9d4fb0537dc2ee098d  $key"
+            echo "c108c4bb93bdf810e096484cc5a3a07179ecbf53c825c4d1c059d9dd38926719  $sig"
+            echo "d43c5cd756284117b617ffc7a2bfa262073c2777eb13c26ef5f2fc68b6e28ef6  $d/swift.tar.gz"
+          } | sha256sum --check | tee captions-results/toolchain-sha256.log
+          gpg --homedir "$d/gpg" --batch --dearmor --output "$d/release.gpg" "$key"
+          gpg --homedir "$d/gpg" --batch --no-auto-key-retrieve --no-default-keyring --keyring "$d/release.gpg" --status-fd 1 --verify "$sig" "$d/swift.tar.gz" | tee captions-results/toolchain-signature.log
+          awk '$2=="GOODSIG" && $3=="EF80A866B47A981F" { good=1 }
+               $2=="VALIDSIG" && $3=="52BB7E3DE28A71BE22EC05FFEF80A866B47A981F" { valid=1 }
+               $2~/^(EXPKEYSIG|EXPSIG|REVKEYSIG|BADSIG|ERRSIG|KEYEXPIRED|SIGEXPIRED)$/ { bad=1 }
+               END { exit !(good && valid && !bad) }' captions-results/toolchain-signature.log
+          mkdir "$d/install"
+          tar xzf "$d/swift.tar.gz" -C "$d/install" --strip-components=1
+          echo "$d/install/usr/bin" >> "$GITHUB_PATH"
+          "$d/install/usr/bin/swift" --version
+
+      - name: Test pinned baseline and candidate (native Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: python3 -B proof/livecaptions-3885-current/verify.py
+
+      - name: Install official Swift 6.4.4 without compiler assertions on Windows
+        if: runner.os == 'Windows'
+        uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+          build_arch: amd64
+          installer-args: 'OptionsInstallAssertsToolchain=0 OptionsInstallNoAssertsToolchain=1'
+
+      - name: Test pinned baseline and candidate (native Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          # Capture the setup action's actual x64 toolchain before MSVC prepends its own tools.
+          # X64 is not guaranteed to use ARM64's Toolchains/6.4.4/usr/bin directory name.
+          $sdk = $env:SDKROOT
+          if (!$sdk -or !(Test-Path -LiteralPath $sdk -PathType Container)) { throw "Swift 6.4.4 SDK missing: $sdk" }
+          $swiftHome = Join-Path $env:LOCALAPPDATA 'Programs\Swift'
+          $choices = @(Get-Command swift.exe -CommandType Application -All -ErrorAction SilentlyContinue | ForEach-Object Source)
+          $choices += @(Get-ChildItem -Path (Join-Path $swiftHome 'Toolchains\*\usr\bin\swift.exe') -File -ErrorAction SilentlyContinue | ForEach-Object FullName)
+          $swift = $null
+          foreach ($choice in ($choices | Select-Object -Unique)) {
+            Write-Host "Installed swift candidate: $choice"
+            if ($choice -match '(?i)[\\/]Toolchains[\\/][^\\/]+\+Asserts[\\/]') { continue }
+            $v = & $choice --version | Out-String
+            if ($v -match 'Swift version 6\.4\.4\s' -and $v -match 'Target:\s*x86_64-.*windows-msvc') { $swift = $choice; break }
+          }
+          if (!$swift) { throw 'Official Swift 6.4.4 x64 not resolved after successful no-assert installer step' }
+          $bin = Split-Path -Parent $swift
+          $driver = Join-Path $bin 'swiftc.exe'
+          if (!(Test-Path -LiteralPath $driver -PathType Leaf)) { throw "swiftc.exe missing beside selected swift.exe: $bin" }
+          $info = (& $driver -print-target-info | Out-String | ConvertFrom-Json)
+          if ($info.target.triple -notmatch '^x86_64-.*windows-msvc') { throw "Wrong Swift target: $($info.target.triple)" }
+          $dirs = @($env:Path -split ';') + @($info.paths.runtimeLibraryPaths)
+          $dirs += @(Get-ChildItem -Path (Join-Path $swiftHome 'Runtimes\*\usr\bin\swiftCore.dll') -File -ErrorAction SilentlyContinue | ForEach-Object DirectoryName)
+          $runtime = $dirs | Where-Object { $_ -and (Test-Path -LiteralPath (Join-Path $_ 'swiftCore.dll') -PathType Leaf) } | Select-Object -First 1
+          if (!$runtime) { throw 'The swiftCore.dll runtime from the official installer was not found' }
+          Write-Host "Resolved swift=$swift runtime=$runtime sdk=$sdk target=$($info.target.triple)"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+          if (!$vs) { throw 'MSVC x64 Build Tools not installed' }
+          $bat = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
+          $changes = & cmd.exe /d /s /c "call `"$bat`" -no_logo -arch=x64 -host_arch=x64 && set"
+          foreach ($line in $changes) {
+            $i = $line.IndexOf('=')
+            if ($i -gt 0) { [Environment]::SetEnvironmentVariable($line.Substring(0,$i), $line.Substring($i+1), 'Process') }
+          }
+          $env:SDKROOT = $sdk
+          $env:Path = "$runtime;$bin;$env:Path"
+          swift --version
+          clang-cl --version
+          Get-Command swift,python,cl | Format-Table Name,Source
+          python -B proof/livecaptions-3885-current/verify.py
+
+      - name: Retain raw test output and exact source provenance, even on failure
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: livecaptions-3885-current-${{ matrix.os }}
+          path: captions-results/
+          retention-days: 7
+          if-no-files-found: warn
