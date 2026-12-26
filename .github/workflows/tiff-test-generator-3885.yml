@@ -1,12 +1,12 @@
-name: ImageDecodeTIFF unfiltered Release baseline/candidate (fork only)
+name: ImageDecodeTIFF Windows-only native CI recovery (fork only)
 'on':
   push:
-    branches: [ci/tiff-test-generator-3885]
+    branches: [ci/tiff-test-generator-windows-3885]
     paths: ['.github/workflows/tiff-test-generator-3885.yml', 'proof/tiff-test-generator-3885/**']
 permissions:
   contents: read
 concurrency:
-  group: tiff-test-generator-3885
+  group: tiff-test-generator-windows-3885
   cancel-in-progress: false
 
 env:
@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025]
+        os: [windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 100
     steps:
@@ -32,49 +32,47 @@ jobs:
           persist-credentials: false
           sparse-checkout: proof/tiff-test-generator-3885
 
-      - name: Install signed official Swift 6.4.4 on Linux
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p tiff-results
-          d=$(mktemp -d "$RUNNER_TEMP/tiff-swift.XXXXXX")
-          mkdir -m700 "$d/gpg"
-          url='https://download.swift.org/swift-6.4.4-release/ubuntu2404/swift-6.4.4-RELEASE/swift-6.4.4-RELEASE-ubuntu24.04.tar.gz'
-          # The vendored signature is byte-for-byte "$url.sig". The one-key public certificate is
-          # from https://www.swift.org/keys/all-keys.asc; merged current self-signature expires 2028-10-11.
-          key='proof/tiff-test-generator-3885/swift-6x-release.asc'
-          sig='proof/tiff-test-generator-3885/swift-6.4.4-ubuntu24.04.tar.gz.sig'
-          curl -fsSL --retry 3 "$url" -o "$d/swift.tar.gz"
-          {
-            echo "6310f9267c7f889a83cb0498dcd647c675586e5327b77d9d4fb0537dc2ee098d  $key"
-            echo "c108c4bb93bdf810e096484cc5a3a07179ecbf53c825c4d1c059d9dd38926719  $sig"
-            echo "d43c5cd756284117b617ffc7a2bfa262073c2777eb13c26ef5f2fc68b6e28ef6  $d/swift.tar.gz"
-          } | sha256sum --check | tee tiff-results/toolchain-sha256.log
-          gpg --homedir "$d/gpg" --batch --dearmor --output "$d/release.gpg" "$key"
-          gpg --homedir "$d/gpg" --batch --no-auto-key-retrieve --no-default-keyring --keyring "$d/release.gpg" --status-fd 1 --verify "$sig" "$d/swift.tar.gz" | tee tiff-results/toolchain-signature.log
-          awk '$2=="GOODSIG" && $3=="EF80A866B47A981F" { good=1 }
-               $2=="VALIDSIG" && $3=="52BB7E3DE28A71BE22EC05FFEF80A866B47A981F" { valid=1 }
-               $2~/^(EXPKEYSIG|EXPSIG|REVKEYSIG|BADSIG|ERRSIG|KEYEXPIRED|SIGEXPIRED)$/ { bad=1 }
-               END { exit !(good && valid && !bad) }' tiff-results/toolchain-signature.log
-          mkdir "$d/install"
-          tar xzf "$d/swift.tar.gz" -C "$d/install" --strip-components=1
-          echo "$d/install/usr/bin" >> "$GITHUB_PATH"
-          "$d/install/usr/bin/swift" --version
-
-      - name: Test pinned baseline and candidate (native Linux)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: python3 -B proof/tiff-test-generator-3885/verify.py
-
-      - name: Install official Swift 6.4.4 without compiler assertions on Windows
+      - name: Install and verify pinned official Swift 6.4.4 x64 NoAsserts on Windows
         if: runner.os == 'Windows'
-        uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
-        with:
-          swift-version: swift-6.4.4-release
-          swift-build: 6.4.4-RELEASE
-          build_arch: amd64
-          installer-args: 'OptionsInstallAssertsToolchain=0 OptionsInstallNoAssertsToolchain=1'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force tiff-results | Out-Null
+          $url = 'https://download.swift.org/swift-6.4.4-release/windows10/swift-6.4.4-RELEASE/swift-6.4.4-RELEASE-windows10.exe'
+          # Microsoft's public WinGet Swift.Toolchain 6.4.4 installer manifest (blob b62694cac813142d79c9032bc8ac6924d3d3bf5a).
+          $expected = 'EAD2FD8269437D2FBB993F076F05D04824A93B685F0D290D0CEDF4C35A51A525'
+          $installer = Join-Path $env:RUNNER_TEMP 'swift-6.4.4-release-x64.exe'
+          curl.exe --fail --location --retry 3 --output "$installer" "$url"
+          $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash
+          "installer SHA256=$hash" | Tee-Object -FilePath 'tiff-results/windows-installer-sha256.log'
+          if ($hash -ne $expected) { throw 'Official Swift installer hash mismatch' }
+          $log = Join-Path $env:RUNNER_TEMP 'swift-install.log'
+          $args = @('/quiet','/log',('"' + $log + '"'),'OptionsInstallAssertsToolchain=0','OptionsInstallNoAssertsToolchain=1')
+          $process = Start-Process -FilePath $installer -ArgumentList $args -Wait -PassThru -Verb RunAs
+          "installer exit=$($process.ExitCode)" | Tee-Object -FilePath 'tiff-results/windows-installer-exit.log'
+          if ($process.ExitCode -notin @(0,3010)) { throw "Swift installer failed: $($process.ExitCode)" }
+          # The composite installer completed successfully on the previous host but its inherited PATH
+          # omitted Swift, so its subsequent 'swift --version' command failed before tests. Locate the
+          # exact no-assert x64 toolchain and runtime on disk instead of relying on registry PATH propagation.
+          $homeDir = Join-Path $env:LOCALAPPDATA 'Programs\Swift'
+          $bin = Join-Path $homeDir 'Toolchains\6.4.4+NoAsserts\usr\bin'
+          $runtime = Join-Path $homeDir 'Runtimes\6.4.4\usr\bin'
+          $sdk = Join-Path $homeDir 'Platforms\6.4.4\Windows.platform\Developer\SDKs\Windows.sdk'
+          foreach ($file in @((Join-Path $bin 'swift.exe'),(Join-Path $bin 'swiftc.exe'),(Join-Path $runtime 'swiftCore.dll'))) {
+            if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Expected official installed runtime/tool missing: $file" }
+          }
+          if (!(Test-Path -LiteralPath $sdk -PathType Container)) { throw "Swift SDK missing: $sdk" }
+          $env:SDKROOT = $sdk
+          $env:Path = "$runtime;$bin;$env:Path"
+          $v = & (Join-Path $bin 'swift.exe') --version | Out-String
+          if ($v -notmatch 'Swift version 6\.4\.4\s' -or $v -notmatch 'Target:\s*x86_64-.*windows-msvc') { throw "Wrong installed Swift: $v" }
+          $v | Tee-Object -FilePath 'tiff-results/windows-installer-version.log'
+          $target = (& (Join-Path $bin 'swiftc.exe') -print-target-info | Out-String | ConvertFrom-Json).target.triple
+          if ($target -notmatch '^x86_64-.*windows-msvc') { throw "Wrong installed Swift target: $target" }
+          "SDKROOT=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $runtime | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Test pinned baseline and candidate (native Windows)
         if: runner.os == 'Windows'
