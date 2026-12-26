@@ -1,0 +1,102 @@
+name: MediaRecorder native before and after (fork only)
+'on':
+  push:
+    branches: [ci/voice-fixtures-3885]
+    paths: ['.github/workflows/voice-fixtures-3885.yml', 'proof/voice-3885/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: voice-3885-native
+  cancel-in-progress: false
+
+env:
+  CANDIDATE_SHA: "e4f3129bf8de9d7ca77e8f6158cbfa5eda9cf673"
+  GIT_TERMINAL_PROMPT: '0'
+  PYTHONUNBUFFERED: '1'
+  PYTHONUTF8: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  package:
+    if: github.repository == 'Aerennel/telegram-macos' && github.event.repository.private == false
+    name: Native MediaRecorder (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 230
+    steps:
+      - name: Fetch CI-only harness (no write credentials)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: proof/voice-3885
+
+      - name: Linux toolchain and native build requirements
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get -qq update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libpulse-dev libglib2.0-dev libssl-dev libzstd-dev libudev-dev pkg-config cmake ninja-build make clang libxkbcommon-dev libfontconfig-dev
+          if ! swift --version 2>/dev/null | grep -q 'Swift version 6.4.4 '; then
+            d=$(mktemp -d "$RUNNER_TEMP/voice-swift.XXXXXX")
+            curl --fail --location --silent --show-error --retry 3 'https://download.swift.org/swift-6.4.4-release/ubuntu2404/swift-6.4.4-RELEASE/swift-6.4.4-RELEASE-ubuntu24.04.tar.gz' -o "$d/verified.tgz"
+            echo "d43c5cd756284117b617ffc7a2bfa262073c2777eb13c26ef5f2fc68b6e28ef6  $d/verified.tgz" | sha256sum --check
+            tar xzf "$d/verified.tgz" -C "$d" --strip-components=1
+            rm -- "$d/verified.tgz"
+            echo "$d/usr/bin" >> "$GITHUB_PATH"
+            "$d/usr/bin/swift" --version
+          fi
+          df -h "$RUNNER_TEMP"
+
+      - name: Install official Swift 6.4.4 without compiler assertions on Windows
+        if: runner.os == 'Windows'
+        uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+          build_arch: amd64
+          installer-args: 'OptionsInstallAssertsToolchain=0 OptionsInstallNoAssertsToolchain=1'
+
+      - name: Stage pinned public engine and real Opus; run both unfiltered suites (Linux)
+        if: runner.os == 'Linux'
+        run: python3 -B proof/voice-3885/verify.py
+
+      - name: Stage pinned public engine and real Opus; run both unfiltered suites (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+          if (!$vs) { throw 'MSVC x64 Build Tools not installed' }
+          $bat = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
+          $changes = & cmd.exe /d /s /c "call `"$bat`" -no_logo -arch=x64 -host_arch=x64 && set"
+          foreach ($line in $changes) {
+            $i = $line.IndexOf('=')
+            if ($i -gt 0) { [Environment]::SetEnvironmentVariable($line.Substring(0,$i), $line.Substring($i+1), 'Process') }
+          }
+          $swiftHome = Join-Path $env:LOCALAPPDATA 'Programs\Swift'
+          $bin = Join-Path $swiftHome 'Toolchains\6.4.4\usr\bin'
+          $runtime = Join-Path $swiftHome 'Runtimes\6.4.4\usr\bin'
+          $sdk = Join-Path $swiftHome 'Platforms\6.4.4\Windows.platform\Developer\SDKs\Windows.sdk'
+          foreach ($path in @($bin,$runtime,$sdk)) { if (!(Test-Path -LiteralPath $path -PathType Container)) { throw "Official Swift 6.4.4 missing: $path" } }
+          $env:SDKROOT = $sdk
+          $env:Path = "$runtime;$bin;$env:Path"
+          swift --version
+          clang-cl --version
+          Get-Command swift,python,cl,ninja,cmake,rustup | Format-Table Name,Source
+          python -B proof/voice-3885/verify.py
+
+      - name: Save actual stage logs and results even if compilation or tests fail
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: voice-3885-${{ matrix.os }}
+          path: voice-results/
+          retention-days: 7
+          if-no-files-found: warn
