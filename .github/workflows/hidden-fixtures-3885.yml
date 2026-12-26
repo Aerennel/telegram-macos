@@ -1,7 +1,7 @@
 name: HiddenSpace unfiltered Release baseline/candidate (fork only)
 'on':
   push:
-    branches: [ci/hidden-fixtures-rebase-3885]
+    branches: [ci/hidden-fixtures-final-3885]
     paths: ['.github/workflows/hidden-fixtures-3885.yml', 'proof/hidden-fixtures-3885/**']
 permissions:
   contents: read

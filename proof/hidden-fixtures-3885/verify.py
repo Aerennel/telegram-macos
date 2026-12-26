@@ -12,8 +12,8 @@ import tempfile
 import threading
 import time
 
-BASE = "118177963cfa43bb9ad7882feedd76b7e54219dd"
-BASE_TREE = "e72fa0040dfd1370670477c2ec71768c46f01cc9"
+BASE = "7e298c6377b7a09e766181b8cee7d3f8af5b4b2b"
+BASE_TREE = "c4156a08fe376a109679025d284f51fc8566c850"
 PINS = json.loads((Path(__file__).with_name("sources.json")).read_text(encoding="utf-8"))
 FEATURE = PINS["candidate"]
 TREES = {BASE: BASE_TREE, FEATURE: PINS["candidate_tree"]}
