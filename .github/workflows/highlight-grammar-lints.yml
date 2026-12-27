@@ -1,0 +1,89 @@
+name: CodeHighlight grammar fixture final lint comparison
+on:
+  push:
+    branches: [qa/highlight-grammar-lints]
+permissions:
+  contents: read
+env:
+  BASE: 9bb10ac233cde3b2f082c5e0c922f74ed588c468
+  CANDIDATE: 9dd53590046ac15002fbd7dc336685a475c0efc1
+jobs:
+  lints:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.BASE }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 4
+          path: candidate
+          persist-credentials: false
+      - name: Fetch lint prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C base rev-parse HEAD)" = "$BASE"
+          test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE"
+          git config --global url.https://github.com/.insteadOf git@github.com:
+          for arm in base candidate; do
+            git -C "$arm" submodule update --init --depth 1 -- packages/Loom tools/agent-harness
+          done
+      - name: Actual official lints and localization A/B
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p lint-evidence
+          python3 -B - <<'PY'
+          import hashlib,json,os,pathlib,subprocess
+          evidence=pathlib.Path('lint-evidence')
+          names=['lint-swift-size','lint-deps','lint-libraries','lint-platform','lint-skin-coverage','lint-skin-branches','lint-native-ui','lint-screen-registrations']
+          statuses={}
+          bad=False
+          counts=[]
+          patches=[]
+          for arm in ['base','candidate']:
+            counts.append(json.loads(subprocess.check_output(['python3','-B','tools/lint-swift-size','--json'],cwd=arm)))
+            (evidence/(arm+'-size-counts.json')).write_text(json.dumps(counts[-1],indent=2))
+          print('Swift total',counts[0]['total'],counts[1]['total'],'test unit',counts[0]['units']['packages/TelegramXPC:tests'],counts[1]['units']['packages/TelegramXPC:tests'])
+          assert counts[0]['total']-counts[1]['total']==6
+          expected=dict(counts[0]['units']);expected['packages/TelegramXPC:tests']-=6
+          assert counts[1]['units']==expected
+          cap=json.loads(pathlib.Path('candidate/tools/lint-swift-size.baseline.json').read_text())
+          assert cap['total']==counts[1]['total']==1010312
+          assert cap['units']['packages/TelegramXPC:tests']==5799
+          for name in names:
+            vals=[]
+            for arm in ['base','candidate']:
+              extra=['--base',os.environ['BASE']] if name=='lint-native-ui' else []
+              proc=subprocess.run(['python3','-B','tools/'+name,'--ci',*extra],cwd=arm,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+              (evidence/(arm+'-'+name+'.log')).write_bytes(proc.stdout)
+              vals.append(proc.returncode)
+              print(name,arm,'exit',proc.returncode)
+              if proc.returncode:
+                print(proc.stdout.decode(errors='replace'))
+                bad=True
+            statuses[name]=vals
+          for arm in ['base','candidate']:
+            proc=subprocess.run(['python3','-B','tools/l10n','gen'],cwd=arm,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+            (evidence/(arm+'-l10n.log')).write_bytes(proc.stdout)
+            patch=subprocess.check_output(['git','diff','--binary','--ignore-submodules=all'],cwd=arm)
+            (evidence/(arm+'-l10n.patch')).write_bytes(patch)
+            patches.append(patch)
+            print(arm,'l10n exit',proc.returncode,'patch bytes',len(patch),'SHA256',hashlib.sha256(patch).hexdigest())
+            if proc.returncode or patch: bad=True
+          assert patches[0]==patches[1]
+          (evidence/'statuses.json').write_text(json.dumps(statuses,indent=2))
+          if bad: raise SystemExit(1)
+          PY
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: highlight-lint-evidence
+          path: lint-evidence/
+          if-no-files-found: warn
+          retention-days: 7
