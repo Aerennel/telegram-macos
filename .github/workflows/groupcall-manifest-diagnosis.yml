@@ -1,0 +1,168 @@
+name: GroupCallScreenUI manifest diagnostic
+on:
+  push:
+    branches: [qa/groupcall-manifest-diagnosis]
+permissions:
+  contents: read
+env:
+  BASE: ece687947f6619204088a2b92c09e862c6883c7a
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: source
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Install pinned Swift from signed official release
+        if: runner.os == 'Linux'
+        working-directory: source
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          archive=swift-6.4.4-RELEASE-ubuntu24.04.tar.gz
+          url="https://download.swift.org/swift-6.4.4-release/ubuntu2404/swift-6.4.4-RELEASE/$archive"
+          install_dir="$RUNNER_TEMP/swift-6.4.4"
+          mkdir -p "$install_dir" "$RUNNER_TEMP/swift-release-keys"
+          chmod 700 "$RUNNER_TEMP/swift-release-keys"
+          curl --fail --location --retry 2 "$url" -o "$RUNNER_TEMP/$archive"
+          curl --fail --location --retry 2 "$url.sig" -o "$RUNNER_TEMP/$archive.sig"
+          curl --fail --location --retry 2 'https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x52BB7E3DE28A71BE22EC05FFEF80A866B47A981F' -o "$RUNNER_TEMP/swift-release-keys.asc"
+          gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --show-keys --with-colons "$RUNNER_TEMP/swift-release-keys.asc" | tee evidence/swift-key.txt
+          grep -Fxq 'fpr:::::::::52BB7E3DE28A71BE22EC05FFEF80A866B47A981F:' evidence/swift-key.txt
+          gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --import "$RUNNER_TEMP/swift-release-keys.asc"
+          gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --status-fd=1 --verify "$RUNNER_TEMP/$archive.sig" "$RUNNER_TEMP/$archive" 2>&1 | tee evidence/swift-signature.txt
+          sha256sum "$RUNNER_TEMP/$archive" | tee evidence/swift-archive-sha256.txt
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$install_dir"
+          mapfile -t binaries < <(find "$install_dir" -path '*/usr/bin/swift' -print)
+          test "${#binaries[@]}" -eq 1
+          bin_dir="$(dirname "${binaries[0]}")"
+          test -x "$bin_dir/swift"
+          "$bin_dir/swift" --version | tee evidence/installed-swift.txt
+          grep -q 'Swift version 6.4.4' evidence/installed-swift.txt
+          echo "$bin_dir" >> "$GITHUB_PATH"
+          echo "PINNED_SWIFT_BIN=$bin_dir" >> "$GITHUB_ENV"
+          rm "$RUNNER_TEMP/$archive" "$RUNNER_TEMP/$archive.sig"
+      - name: Install Swift on Windows
+        if: runner.os == 'Windows'
+        uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+      - name: Verify native toolchain, exact manifest and pinned Loom
+        working-directory: source
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          test "$(git rev-parse HEAD^)" = "$BASE"
+          swift --version | tee evidence/swift.txt
+          grep -q 'Swift version 6.4.4' evidence/swift.txt
+          git config --global url.https://github.com/.insteadOf git@github.com:
+          git submodule update --init --depth 1 -- packages/Loom
+          test "$(git -C packages/Loom rev-parse HEAD)" = "$(git ls-tree HEAD packages/Loom | awk '{print $3}')"
+          git submodule status packages/Loom | tee evidence/loom.txt
+          git hash-object packages/GroupCallScreenUI/Package.swift | tee evidence/stock-blob.txt
+          test "$(git hash-object packages/GroupCallScreenUI/Package.swift)" = a04136fe00738525902ca4ce28ba02507b102e4a
+      - name: Real SwiftPM controls and GroupCall native manifest A/B
+        working-directory: source
+        run: |
+          set -euo pipefail
+          python -B - <<'PY'
+          import hashlib, json, os, pathlib, subprocess, sys
+          P=pathlib.Path; root=P.cwd().resolve(); pkg=root/'packages/GroupCallScreenUI'; f=pkg/'Package.swift'; out=(root/'evidence').resolve(); out.mkdir(parents=True,exist_ok=True)
+          assert (root/'packages/Loom/Package.swift').is_file() and (root/'tools/engine/Package.swift').is_file()
+          orig=f.read_bytes(); blob=lambda b:hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest(); assert blob(orig)=='a04136fe00738525902ca4ce28ba02507b102e4a',blob(orig)
+          t=orig.decode(); a=t.index('        package = Package(\n'); b=t.index('    } else {\n',a); block=t[a:b]; p=block.index('            targets: [\n'); targets=block[p+len('            targets: '):].rstrip(); assert targets.endswith('])'); targets=targets[:-1]; targetlines=targets.splitlines(); targets=targetlines[0]+'\n'+'\n'.join(x[4:] for x in targetlines[1:]); candidate=(t[:a]+'        package.platforms = nil\n        package.products = []\n        package.dependencies = [.package(name: "PlatformServices", path: "../PlatformServices")]\n        package.targets = '+targets+'\n'+t[b:]).replace('var package = Package(', 'let package = Package(',1).encode(); assert candidate.count(b'\n')==orig.count(b'\n'); assert blob(candidate)=='0da59919703179c9827bc3f5438c8a6bb5834c09',blob(candidate)
+          (out/'candidate.swift').write_bytes(candidate); (out/'stock.swift').write_bytes(orig)
+          oracle=('// swift-tools-version:5.9\nimport PackageDescription\nlet '+block.strip()+'\n').encode()
+          def run(tag,src,full=False,folder=pkg):
+           path=folder/'Package.swift'; path.write_bytes(src); e=os.environ.copy(); e.pop('TELEGRAM_ENGINE',None); e.pop('LOOM_PORTABLE',None); e['PROBE']='1'
+           if full:e['TELEGRAM_ENGINE']=(root/'tools/engine').as_posix()
+           cmd=['swift','package','--manifest-cache','none','--package-path',str(folder),'--scratch-path',str(out/(tag+'-scratch')),'dump-package']; r=subprocess.run(cmd,cwd=root,env=e,capture_output=True,timeout=150); (out/(tag+'.stdout')).write_bytes(r.stdout); (out/(tag+'.stderr')).write_bytes(r.stderr); (out/(tag+'.exit')).write_text(str(r.returncode)); print(tag,'exit',r.returncode,'stdout',len(r.stdout),'stderr',r.stderr.decode(errors='replace'),flush=True); return r.returncode,(json.loads(r.stdout) if r.returncode==0 else None)
+          probe=out/'probe'; probe.mkdir()
+          prefix='// swift-tools-version:5.9\nimport PackageDescription\n'
+          tiny=[('one','let package = Package(name:"Probe")\n'),('two','var package = Package(name:"Unused")\npackage = Package(name:"Probe")\n'),('conditional','let package: Package\nif Context.environment["PROBE"] == "1" { package = Package(name:"Probe") } else { package = Package(name:"Unused") }\n'),('mutate','let package = Package(name:"Unused")\npackage.name="Probe"\n')]
+          tr={name:run('tiny-'+name,(prefix+src).encode(),folder=probe) for name,src in tiny}
+          try:
+           so,s=run('stock-fallback',orig); co,c=run('candidate-fallback',candidate); ro,o=run('oracle-fallback',oracle); fo,fs=run('stock-full-eval-only',orig,True); go,fc=run('candidate-full-eval-only',candidate,True)
+           assert co==ro==fo==go==0; assert c==o and fs==fc,'full manifest JSON mismatch'; assert c['name']=='GroupCallScreenUI' and sorted(x['name'] for x in c['targets'])==['GroupCallScreenUI','GroupCallScreenUITests']; assert c['products']==[] and len(c['dependencies'])==1 and len(fs['dependencies'])>8 and fs['products'] and 'TelegramEngine' in json.dumps(fs['dependencies']); assert any(x['path']=='Tests/GroupCallScreenUITests/Portable' for x in c['targets']); assert any('GroupVideoCoverageTests.swift' in x.get('exclude',[]) for x in fs['targets']);
+           assert tr['one'][0]==tr['conditional'][0]==tr['mutate'][0]==0; assert tr['one'][1]==tr['conditional'][1]==tr['mutate'][1]
+           if sys.platform=='win32':
+            assert so!=0 and 'Invalid manifest' in (out/'stock-fallback.stderr').read_text(errors='replace')
+            assert tr['two'][0]!=0 and 'Invalid manifest' in (out/'tiny-two.stderr').read_text(errors='replace')
+           else:
+            assert so==0 and s==c
+            assert tr['two'][0]==0 and tr['two'][1]==tr['one'][1]
+           summary={'stock':so,'candidate':co,'fallbackOracle':ro,'stockFull':fo,'candidateFull':go,'fallbackExact':c==o,'fullExact':fs==fc,'candidateBlob':blob(candidate),'tiny':{k:v[0] for k,v in tr.items()}}; print(json.dumps(summary),flush=True); (out/'summary.json').write_text(json.dumps(summary))
+          finally:f.write_bytes(orig)
+          PY
+          git diff --exit-code -- packages/GroupCallScreenUI/Package.swift
+      - name: Native portable target before and after
+        working-directory: source
+        run: |
+          set -euo pipefail
+          unset TELEGRAM_ENGINE LOOM_RUST_LIBRARY LOOM_PORTABLE
+          rustup toolchain install 1.96.1 --profile minimal --component rustfmt --component clippy
+          (cd rust/app && rustc --version && cargo --version) | tee evidence/rust.txt
+          grep -q 'rustc 1.96.1' evidence/rust.txt
+          python -B tools/test-linux-parsers --submodules GroupCallScreenUITests | tee evidence/submodules-required.txt
+          grep -Fxq 'packages/Loom' evidence/submodules-required.txt
+          set +e
+          python -B tools/test-linux-parsers GroupCallScreenUITests > evidence/stock-suite.log 2>&1
+          rc=$?
+          set -e
+          cat evidence/stock-suite.log
+          echo "$rc" > evidence/stock-suite.exit
+          if [ "$RUNNER_OS" = Windows ]; then
+            test "$rc" -ne 0
+            grep -Ei 'Invalid manifest' evidence/stock-suite.log
+          else
+            test "$rc" -eq 0
+            mkdir -p evidence/stock-xml
+            cp .build/*-parsers/GroupCallScreenUITests*.xml evidence/stock-xml/
+          fi
+          cp evidence/candidate.swift packages/GroupCallScreenUI/Package.swift
+          trap 'cp evidence/stock.swift packages/GroupCallScreenUI/Package.swift' EXIT
+          test "$(git hash-object packages/GroupCallScreenUI/Package.swift)" = 0da59919703179c9827bc3f5438c8a6bb5834c09
+          python -B tools/test-linux-parsers GroupCallScreenUITests 2>&1 | tee evidence/candidate-suite.log
+          mkdir -p evidence/candidate-xml
+          cp .build/*-parsers/GroupCallScreenUITests*.xml evidence/candidate-xml/
+          python -B - <<'PY'
+          import hashlib,pathlib,sys,xml.etree.ElementTree as ET
+          def cases(folder):
+              ids=[]
+              for p in pathlib.Path('evidence',folder).glob('GroupCallScreenUITests*.xml'):
+                  for c in ET.parse(p).iter('testcase'):
+                      assert c.find('failure') is None and c.find('error') is None and c.find('skipped') is None, ET.tostring(c)
+                      ids.append((c.get('classname',''),c.attrib['name']))
+              assert ids and len(ids)==len(set(ids)),ids
+              return sorted(ids)
+          candidate=cases('candidate-xml')
+          if sys.platform!='win32':assert candidate==cases('stock-xml')
+          print(len(candidate),'actual tests, no failures or skips',hashlib.sha256(repr(candidate).encode()).hexdigest())
+          PY
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: groupcall-native-${{ matrix.os }}
+          path: |
+            source/evidence/*.txt
+            source/evidence/*.log
+            source/evidence/*.exit
+            source/evidence/*.stdout
+            source/evidence/*.stderr
+            source/evidence/*.json
+            source/evidence/*.swift
+            source/evidence/*-xml/*.xml
+          if-no-files-found: warn
+          retention-days: 7
