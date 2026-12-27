@@ -1,0 +1,308 @@
+name: Isolated parser Rust bridge native V3
+on:
+  push:
+    branches: [qa/parser-bridge-native-v3]
+permissions:
+  contents: read
+env:
+  BASE: bb717bd0637d7105074f1f2373c41fdcd0116564
+  CANDIDATE: 1e68f20f9449d0824d82f4e2d3e9400325ffdc14
+  SWIFT_IMAGE: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Preserve checked-in source line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          sparse-checkout: .github/qa
+          path: harness
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 4
+          path: source
+          persist-credentials: false
+      - name: Install pinned Swift from signed official release
+        if: runner.os == 'Linux'
+        working-directory: source
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          archive=swift-6.4.4-RELEASE-ubuntu24.04.tar.gz
+          url="https://download.swift.org/swift-6.4.4-release/ubuntu2404/swift-6.4.4-RELEASE/$archive"
+          install_dir="$RUNNER_TEMP/swift-6.4.4"
+          mkdir -p "$install_dir" "$RUNNER_TEMP/swift-release-keys"
+          chmod 700 "$RUNNER_TEMP/swift-release-keys"
+          curl --fail --location --retry 2 "$url" -o "$RUNNER_TEMP/$archive"
+          curl --fail --location --retry 2 "$url.sig" -o "$RUNNER_TEMP/$archive.sig"
+          curl --fail --location --retry 2 'https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x52BB7E3DE28A71BE22EC05FFEF80A866B47A981F' -o "$RUNNER_TEMP/swift-release-keys.asc"
+          gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --show-keys --with-colons "$RUNNER_TEMP/swift-release-keys.asc" | tee evidence/swift-key.txt
+          grep -Fxq 'fpr:::::::::52BB7E3DE28A71BE22EC05FFEF80A866B47A981F:' evidence/swift-key.txt
+          gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --import "$RUNNER_TEMP/swift-release-keys.asc"
+          gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --status-fd=1 --verify "$RUNNER_TEMP/$archive.sig" "$RUNNER_TEMP/$archive" 2>&1 | tee evidence/swift-signature.txt
+          sha256sum "$RUNNER_TEMP/$archive" | tee evidence/swift-archive-sha256.txt
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$install_dir"
+          mapfile -t binaries < <(find "$install_dir" -path '*/usr/bin/swift' -print)
+          test "${#binaries[@]}" -eq 1
+          bin_dir="$(dirname "${binaries[0]}")"
+          test -x "$bin_dir/swift"
+          "$bin_dir/swift" --version | tee evidence/installed-swift.txt
+          grep -q 'Swift version 6.4.4' evidence/installed-swift.txt
+          echo "$bin_dir" >> "$GITHUB_PATH"
+          echo "PINNED_SWIFT_BIN=$bin_dir" >> "$GITHUB_ENV"
+          rm "$RUNNER_TEMP/$archive" "$RUNNER_TEMP/$archive.sig"
+      - name: Install Swift on Windows
+        if: runner.os == 'Windows'
+        uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+      - name: Verify native toolchain and unmodified app sources
+        working-directory: source
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          git diff --name-only "$BASE" HEAD | tee evidence/candidate-files.txt
+          test "$(git diff --name-only "$BASE" HEAD | tr -d '\r')" = "$(printf 'tools/test-linux-parsers\ntools/tests/test_linux_parsers.py')"
+          git show "${BASE}:tools/test-linux-parsers" > tools/test-linux-parsers.stock
+          git show "${BASE}:tools/tests/test_linux_parsers.py" > tools/tests/test_linux_parsers.stock.py
+          git hash-object tools/test-linux-parsers.stock tools/test-linux-parsers tools/tests/test_linux_parsers.py | tee evidence/governing-blobs.txt
+          swift --version | tee evidence/swift.txt
+          grep -q 'Swift version 6.4.4' evidence/swift.txt
+          if [ "$RUNNER_OS" = Linux ]; then docker pull --quiet "$SWIFT_IMAGE"; fi
+      - name: Real no-bridge control and stock direct-suite regression
+        working-directory: source
+        run: |
+          set -euo pipefail
+          prefix=()
+          if [ "$RUNNER_OS" = Linux ]; then prefix=(--prefix "docker run --rm --network none --user $(id -u):$(id -g) --env HOME=/tmp --volume $PWD:$PWD --workdir $PWD $SWIFT_IMAGE"); fi
+          test ! -e rust/app/build/libloom_bridge.a
+          test ! -e rust/app/build/loom_bridge.lib
+          test ! -d rust/target
+          test -z "$(python -B tools/test-linux-parsers --submodules ContentDigestTests)"
+          python -B tools/test-linux-parsers ContentDigestTests "${prefix[@]}" 2>&1 | tee evidence/control.log
+          grep -E '\| ContentDigestTests \|.*\| 49 \|.*\| passed \|' evidence/control.log
+          test ! -e rust/app/build/libloom_bridge.a
+          test ! -e rust/app/build/loom_bridge.lib
+          test ! -d rust/target
+          set +e
+          python -B tools/test-linux-parsers.stock PictureCompressionTests "${prefix[@]}" >evidence/stock-red.log 2>&1
+          rc=$?
+          set -e
+          cat evidence/stock-red.log
+          echo "$rc" >evidence/stock-red-exit.txt
+          test "$rc" -ne 0
+          grep -Ei 'cannot find -lloom_bridge|unable to find library -lloom_bridge|library not found for -lloom_bridge|cannot open input file.*loom_bridge|could not open.*loom_bridge|cannot find.*loom_bridge|could not find.*loom_bridge' evidence/stock-red.log
+      - name: Check reported native prerequisites and fetch exact sources
+        working-directory: source
+        run: |
+          set -euo pipefail
+          for suite in BoundedInflateTests PictureCompressionTests HiddenSpaceTests LoomAudioPayloadTests; do
+            python -B tools/test-linux-parsers --submodules "$suite" | tr -d '\r' | tee "evidence/$suite-submodules.txt"
+            grep -Fxq 'packages/Loom' "evidence/$suite-submodules.txt"
+          done
+          git config --global url.https://github.com/.insteadOf git@github.com:
+          mapfile -t modules < <(python -B tools/test-linux-parsers --submodules | tr -d '\r')
+          git submodule update --init --depth 1 -- "${modules[@]}"
+          test -f packages/Loom/rust/bridge/Cargo.toml
+          git submodule status | tee evidence/submodules.txt
+          test "$(git -C packages/Loom rev-parse HEAD)" = "$(git ls-tree HEAD packages/Loom | awk '{print $3}')"
+          rustup toolchain install 1.96.1 --profile minimal --component rustfmt --component clippy
+          (cd rust/app && rustc --version && cargo --version) | tee evidence/rust.txt
+          grep -q 'rustc 1.96.1' evidence/rust.txt
+      - name: Baseline and candidate tool tests
+        working-directory: source
+        run: |
+          set -euo pipefail
+          cp tools/test-linux-parsers tools/test-linux-parsers.candidate
+          cp tools/test-linux-parsers.stock tools/test-linux-parsers
+          python -B tools/tests/test_linux_parsers.stock.py -v 2>&1 | tee evidence/stock-unit-tests.log
+          cp tools/test-linux-parsers.candidate tools/test-linux-parsers
+          python -B tools/tests/test_linux_parsers.py -v 2>&1 | tee evidence/candidate-unit-tests.log
+          grep -F 'Ran 17 tests' evidence/stock-unit-tests.log
+          grep -F 'Ran 20 tests' evidence/candidate-unit-tests.log
+          ! grep -E '^OK \(skipped|\.\.\. skipped' evidence/stock-unit-tests.log evidence/candidate-unit-tests.log
+          git diff --exit-code -- tools/test-linux-parsers tools/tests/test_linux_parsers.py
+      - name: Candidate actual parser tests from an absent bridge
+        working-directory: source
+        run: |
+          set -euo pipefail
+          test ! -e rust/app/build/libloom_bridge.a
+          test ! -e rust/app/build/loom_bridge.lib
+          test ! -d rust/target
+          test -z "${LOOM_RUST_LIBRARY:-}"
+          prefix=()
+          suites=(PictureCompressionTests HiddenSpaceTests LoomAudioPayloadTests)
+          if [ "$RUNNER_OS" = Linux ]; then
+            prefix=(--prefix "docker run --rm --network none --user $(id -u):$(id -g) --env HOME=/tmp --volume $PWD:$PWD --workdir $PWD $SWIFT_IMAGE")
+            suites+=(BoundedInflateTests)
+          fi
+          python -B tools/test-linux-parsers "${suites[@]}" "${prefix[@]}" 2>&1 | tee evidence/candidate-native.log
+          if [ "$RUNNER_OS" = Linux ]; then
+            test -s rust/app/build/libloom_bridge.a
+            sha256sum rust/app/build/libloom_bridge.a | tee evidence/bridge-sha256.txt
+          else
+            test -s rust/app/build/loom_bridge.lib
+            sha256sum rust/app/build/loom_bridge.lib | tee evidence/bridge-sha256.txt
+          fi
+          mkdir -p evidence/candidate-xml
+          cp .build/*-parsers/*Tests*.xml evidence/candidate-xml/
+      - name: Stock actual parser tests with the genuine bridge now built
+        working-directory: source
+        run: |
+          set -euo pipefail
+          prefix=()
+          suites=(PictureCompressionTests HiddenSpaceTests LoomAudioPayloadTests)
+          if [ "$RUNNER_OS" = Linux ]; then
+            prefix=(--prefix "docker run --rm --network none --user $(id -u):$(id -g) --env HOME=/tmp --volume $PWD:$PWD --workdir $PWD $SWIFT_IMAGE")
+            suites+=(BoundedInflateTests)
+          fi
+          if [ "$RUNNER_OS" = Windows ]; then
+            # Stock needs both the actual prepared archive and the existing Loom override.
+            # Candidate was run without this environment variable.
+            export LOOM_RUST_LIBRARY="$(python -c 'from pathlib import Path; print(Path("rust/app/build").resolve())' | tr -d '\r')"
+            test -s rust/app/build/loom_bridge.lib
+            printf '%s\n' "$LOOM_RUST_LIBRARY" | tee evidence/stock-prepared-loom-directory.txt
+          fi
+          python -B tools/test-linux-parsers.stock "${suites[@]}" "${prefix[@]}" 2>&1 | tee evidence/stock-prepared-native.log
+          mkdir -p evidence/stock-xml
+          cp .build/*-parsers/*Tests*.xml evidence/stock-xml/
+          python -B - <<'PY'
+          import hashlib,pathlib,sys,xml.etree.ElementTree as ET
+          suites=['PictureCompressionTests','HiddenSpaceTests','LoomAudioPayloadTests']+([] if sys.platform=='win32' else ['BoundedInflateTests'])
+          for suite in suites:
+              arms=[]
+              for folder in ('candidate-xml','stock-xml'):
+                  ids=[]
+                  for path in pathlib.Path('evidence',folder).glob(suite+'*.xml'):
+                      for c in ET.parse(path).iter('testcase'):
+                          assert c.find('failure') is None and c.find('error') is None, ET.tostring(c)
+                          ids.append((c.get('classname',''),c.attrib['name'],c.find('skipped') is not None))
+                  assert ids and len(ids)==len(set(ids)),(suite,folder,ids)
+                  arms.append(sorted(ids))
+              assert arms[0]==arms[1],(suite,arms)
+              print(suite,len(arms[0]),'same test IDs and outcomes',sum(c[2] for c in arms[0]),'XML skips',hashlib.sha256(repr(arms[0]).encode()).hexdigest())
+          PY
+      - name: Verify known upstream Windows BoundedInflate test error remains
+        if: runner.os == 'Windows'
+        working-directory: source
+        run: |
+          set -euo pipefail
+          set +e
+          python -B tools/test-linux-parsers BoundedInflateTests >evidence/windows-bounded-inflate-known-failure.log 2>&1
+          rc=$?
+          set -e
+          cat evidence/windows-bounded-inflate-known-failure.log
+          test "$rc" -ne 0
+          grep -Ei 'type.*Self.*has no member.*crc32' evidence/windows-bounded-inflate-known-failure.log
+      - name: Actual SwiftPM suite linkage inventory on this operating system
+        working-directory: source
+        run: |
+          set -euo pipefail
+          python -B ../harness/.github/qa/parser-bridge-audit.py --root . --output evidence/manifest-audit.json 2>&1 | tee evidence/manifest-audit.log
+          python -B - <<'PY'
+          import json, pathlib, sys, importlib.machinery
+          runner=importlib.machinery.SourceFileLoader('parser_runner','tools/test-linux-parsers').load_module()
+          rs=json.loads(pathlib.Path('evidence/manifest-audit.json').read_text())
+          p='windows' if sys.platform=='win32' else 'linux'
+          flags={e['suite']:bool(e.get('rust_bridge')) for e in runner.SUITES if e.get('platform',p)==p}
+          assert set(flags)=={r['suite'] for r in rs}
+          unknown=[r for r in rs if r['links'] is None]
+          print('Unresolved graph entries:',unknown)
+          mismatches=[r for r in rs if r['links'] is not None and flags[r['suite']]!=r['links']]
+          print('Metadata disagreements:',mismatches)
+          assert not mismatches, mismatches
+          assert all(r['suite']=='ImageDecodeProcessTests' and flags[r['suite']] for r in unknown), unknown
+          print('Flagged suites',sum(flags.values()),'no bridge',len(flags)-sum(flags.values()))
+          PY
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: parser-native-${{ matrix.os }}
+          path: |
+            source/evidence/
+            source/.build/*-parsers/*Tests*.xml
+          if-no-files-found: warn
+          retention-days: 7
+  lints:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.BASE }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 4
+          path: candidate
+          persist-credentials: false
+      - name: Fetch official lint prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global url.https://github.com/.insteadOf git@github.com:
+          for arm in base candidate; do
+            git -C "$arm" submodule update --init --depth 1 -- packages/Loom tools/agent-harness
+          done
+      - name: Run actual official linters and localization generator on both revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p lint-evidence
+          python3 -B - <<'PY'
+          import hashlib,json,os,pathlib,subprocess
+          evidence=pathlib.Path('lint-evidence')
+          names=['lint-swift-size','lint-deps','lint-libraries','lint-platform','lint-skin-coverage','lint-skin-branches','lint-native-ui','lint-screen-registrations']
+          statuses={}
+          bad=False
+          for name in names:
+              vals=[]
+              for arm in ['base','candidate']:
+                  extra=['--base',os.environ['BASE']] if name=='lint-native-ui' else []
+                  proc=subprocess.run(['python3','-B','tools/'+name,'--ci',*extra],cwd=arm,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+                  (evidence/(arm+'-'+name+'.log')).write_bytes(proc.stdout)
+                  vals.append(proc.returncode)
+                  print(name,arm,'exit',proc.returncode)
+                  if proc.returncode:
+                      print(proc.stdout.decode(errors='replace'))
+                      bad=True
+              statuses[name]=vals
+          counts=[]
+          patches=[]
+          for arm in ['base','candidate']:
+              counts.append(json.loads(subprocess.check_output(['python3','-B','tools/lint-swift-size','--json'],cwd=arm)))
+              proc=subprocess.run(['python3','-B','tools/l10n','gen'],cwd=arm,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+              (evidence/(arm+'-l10n.log')).write_bytes(proc.stdout)
+              patch=subprocess.check_output(['git','diff','--binary','--ignore-submodules=all'],cwd=arm)
+              (evidence/(arm+'-l10n.patch')).write_bytes(patch)
+              patches.append(patch)
+              print(arm,'l10n exit',proc.returncode,'patch bytes',len(patch),'SHA256',hashlib.sha256(patch).hexdigest())
+              if proc.returncode or patch: bad=True
+          print('Total Swift:',counts[0]['total'],counts[1]['total'])
+          assert counts[0]==counts[1], 'Tool-only change unexpectedly altered Swift counts'
+          assert patches[0]==patches[1], 'Generated output differs between app-identical sources'
+          (evidence/'statuses.json').write_text(json.dumps(statuses,indent=2))
+          if bad: raise SystemExit(1)
+          PY
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: parser-lint-evidence
+          path: lint-evidence/
+          if-no-files-found: warn
+          retention-days: 7
