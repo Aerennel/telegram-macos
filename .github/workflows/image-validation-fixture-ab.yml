@@ -1,0 +1,181 @@
+name: Image validation fixture A-B
+on:
+  push:
+    branches: [qa/image-validation-fixture-ab]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  SWIFT_IMAGE: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
+  BASE: 8ee609906e565ddaacbae8dae2d81ac19b86bd91
+  CANDIDATE: 7b0395b520535dd678940fc85e12f8924dc61f0f
+jobs:
+  native:
+    name: ${{ matrix.os }} / ${{ matrix.arm }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+        arm: [base, candidate]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.arm == 'base' && env.BASE || env.CANDIDATE }}
+          persist-credentials: false
+      - name: Verify revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected="${{ matrix.arm == 'base' && env.BASE || env.CANDIDATE }}"
+          test "$(git rev-parse HEAD)" = "$expected"
+          git status --porcelain
+          git log -1 --format=%H
+      - name: Install pinned Swift on Windows
+        if: runner.os == 'Windows'
+        uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+      - name: Official isolated suite on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          uname -a | tee evidence/system.txt
+          docker pull --quiet "$SWIFT_IMAGE"
+          prefix="docker run --rm --network none --user $(id -u):$(id -g) --env HOME=/tmp --volume $PWD:$PWD --workdir $PWD $SWIFT_IMAGE"
+          test -z "$(python3 tools/test-linux-parsers --submodules ImageDecodeValidationTests)"
+          python3 tools/test-linux-parsers ImageDecodeValidationTests --prefix "$prefix" 2>&1 | tee evidence/test.log
+      - name: Official isolated suite on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force evidence | Out-Null
+          [System.Environment]::OSVersion.VersionString | Tee-Object evidence/system.txt
+          swift --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = swift --version | Out-String
+          if ($version -notmatch '6\.4\.4') { throw 'Unexpected Swift version' }
+          $modules = python tools/test-linux-parsers --submodules ImageDecodeValidationTests
+          if ($LASTEXITCODE -ne 0 -or $modules) { throw 'Unexpected submodule list' }
+          python tools/test-linux-parsers ImageDecodeValidationTests 2>&1 | Tee-Object evidence/test.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify test identities and outcomes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib, pathlib, re, sys, xml.etree.ElementTree as ET
+          platform = "windows" if sys.platform == "win32" else "linux"
+          reports = pathlib.Path(".build") / (platform + "-parsers")
+          report = reports / "ImageDecodeValidationTests.xml"
+          companion = reports / "ImageDecodeValidationTests-swift-testing.xml"
+          assert report.is_file(), report
+          ids = []
+          for path in (report, companion):
+              if not path.exists():
+                  continue
+              for case in ET.parse(path).iter("testcase"):
+                  assert not any(case.find(tag) is not None for tag in ("failure", "error", "skipped")), ET.tostring(case, encoding="unicode")
+                  ids.append(case.attrib["classname"].split(".")[-1] + "." + case.attrib["name"])
+          ids.sort()
+          data = "\n".join(ids).encode()
+          digest = hashlib.sha256(data).hexdigest()
+          print(data.decode())
+          print("test IDs:", len(ids), "unique:", len(set(ids)), "sha256:", digest)
+          assert len(ids) == len(set(ids)) == 52
+          assert digest == "a98208e6b1d5bfc4af4c970e71006970dc95c698c054986e50998e4a78c94998"
+          log = pathlib.Path("evidence/test.log").read_text(encoding="utf-8-sig", errors="replace")
+          assert re.search(r"\| ImageDecodeValidationTests \|[^\n]*\| 52 \|[^\n]*\| passed \|", log), "The official runner did not report 52 passing tests"
+          pathlib.Path("evidence/test-ids.txt").write_bytes(data + b"\n")
+          PY
+      - name: Preserve raw logs and XML
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-${{ matrix.os }}-${{ matrix.arm }}
+          path: |
+            evidence/
+            .build/*-parsers/ImageDecodeValidationTests*.xml
+          include-hidden-files: true
+          if-no-files-found: warn
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.BASE }}
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.CANDIDATE }}
+          path: candidate
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Fetch lint dependencies
+        shell: bash
+        run: |
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          for arm in baseline candidate; do
+            git -C "$arm" submodule update --init --depth 1 -- packages/Loom tools/agent-harness
+          done
+      - name: Run official lint list on both revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir evidence
+          python3 - <<'PY'
+          import pathlib, subprocess, re, json, os
+          names = ["lint-swift-size", "lint-deps", "lint-libraries", "lint-platform", "lint-skin-coverage", "lint-skin-branches", "lint-native-ui", "lint-screen-registrations"]
+          roots = ["baseline", "candidate"]
+          report = {}
+          def run(arm, name):
+              extra = ["--base", os.environ["BASE"]] if name == "lint-native-ui" else []
+              p = subprocess.run(["python3", "-B", "tools/" + name, "--ci", *extra], cwd=arm, capture_output=True, text=True)
+              text = p.stdout + p.stderr
+              pathlib.Path("evidence", arm + "-" + name + ".txt").write_text(text, encoding="utf-8")
+              return p.returncode, text
+          def problems(text):
+              return {re.sub(r":\d+(?::\d+)?:", ":", re.sub(r"\bin \d+(?:\.\d+)? s\b", "", x)) for x in text.splitlines() if not re.match(r"Swift lines:|lint-deps: \d", x)}
+          bad = False
+          for name in names:
+              vals = [run(arm, name) for arm in roots]
+              before, after = vals
+              print(name, "baseline exit", before[0], "candidate exit", after[0])
+              report[name] = [before[0], after[0]]
+              if after[0]:
+                  fresh = problems(after[1]) - problems(before[1]) if before[0] else problems(after[1])
+                  if fresh or not before[0]:
+                      print("New lint output:", *sorted(fresh), sep="\n")
+                      bad = True
+                  else:
+                      print("Pre-existing lint output (not a clean lint).")
+          metrics = []
+          for arm in roots:
+              p = subprocess.run(["python3","-B","tools/lint-swift-size","--json"], cwd=arm, capture_output=True, text=True, check=True)
+              metrics.append(json.loads(p.stdout))
+          assert metrics[0]["total"] - metrics[1]["total"] == 7
+          unit = "packages/ImageDecodeXPC:tests"
+          assert metrics[0]["units"][unit] - metrics[1]["units"][unit] == 7
+          print("Swift totals:", metrics[0]["total"], metrics[1]["total"], "unit:", metrics[0]["units"][unit], metrics[1]["units"][unit])
+          for arm in roots:
+              p = subprocess.run(["python3","-B","tools/l10n","gen"],cwd=arm, capture_output=True, text=True,check=True)
+              pathlib.Path("evidence", arm+"-l10n.txt").write_text(p.stdout+p.stderr,encoding="utf8")
+              diff = subprocess.check_output(["git","diff","--ignore-submodules=all","--name-only"],cwd=arm,text=True)
+              print(arm, "localization generated changes:", repr(diff))
+              if diff.strip(): bad = True
+          pathlib.Path("evidence/lint-status.json").write_text(json.dumps(report,indent=2))
+          if bad: raise SystemExit(1)
+          PY
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lint-evidence
+          path: evidence/
+          if-no-files-found: warn
