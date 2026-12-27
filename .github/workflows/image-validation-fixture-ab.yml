@@ -7,8 +7,8 @@ permissions:
   contents: read
 env:
   SWIFT_IMAGE: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
-  BASE: 8ee609906e565ddaacbae8dae2d81ac19b86bd91
-  CANDIDATE: 7b0395b520535dd678940fc85e12f8924dc61f0f
+  BASE: 1e445af69a61c08f4a74e2eeefa5dadbc34afbb0
+  CANDIDATE: 8fcb2681720bb20369660a690034cdbec5dea090
 jobs:
   native:
     name: ${{ matrix.os }} / ${{ matrix.arm }}
