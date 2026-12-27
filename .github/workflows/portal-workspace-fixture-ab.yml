@@ -1,0 +1,130 @@
+name: Linux portal fixture A-B
+on:
+  push:
+    branches: [qa/shared-portal-workspace-fixture-ab]
+permissions:
+  contents: read
+env:
+  SWIFT_IMAGE: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
+  BASE: ba64b4f5f04e18f6000ebb4991a36a0e35b31eeb
+  CANDIDATE: 61387b0f66cc99b44fd1b4b609b423c89dee933b
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: qa
+          persist-credentials: false
+          sparse-checkout: .github/qa
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.BASE }}
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.CANDIDATE }}
+          path: candidate
+          persist-credentials: false
+      - name: Official native suite on same runner and both revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir evidence
+          root="$PWD"
+          uname -a | tee evidence/system.txt
+          cat /etc/os-release >> evidence/system.txt
+          id | tee -a evidence/system.txt
+          docker pull --quiet "$SWIFT_IMAGE"
+          test "$(git -C baseline rev-parse HEAD)" = "$BASE"
+          test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE"
+          for arm in baseline candidate; do
+            (
+              cd "$arm"
+              test -z "$(python3 tools/test-linux-parsers --submodules PlatformLinuxTests)"
+              prefix="docker run --rm --network none --user $(id -u):$(id -g) --env HOME=/tmp --volume $PWD:$PWD --workdir $PWD $SWIFT_IMAGE"
+              set +e
+              python3 tools/test-linux-parsers PlatformLinuxTests --prefix "$prefix" 2>&1 | tee "$root/evidence/$arm.log"
+              code=${PIPESTATUS[0]}
+              set -e
+              echo "$code" > "$root/evidence/$arm.exit"
+              test -f .build/linux-parsers/PlatformLinuxTests.xml && cp .build/linux-parsers/PlatformLinuxTests.xml "$root/evidence/$arm.xml" || true
+              if [ -f .build/linux-parsers/PlatformLinuxTests-swift-testing.xml ]; then
+                cp .build/linux-parsers/PlatformLinuxTests-swift-testing.xml "$root/evidence/$arm-swift-testing.xml"
+              fi
+            )
+          done
+          python3 qa/.github/qa/portal_ab_audit.py evidence/baseline.xml evidence/baseline.log "$(cat evidence/baseline.exit)" evidence/candidate.xml evidence/candidate.log "$(cat evidence/candidate.exit)" | tee evidence/audit.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: native-portal-evidence
+          path: evidence/
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.BASE }}
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.CANDIDATE }}
+          path: candidate
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Fetch lint dependencies
+        run: |
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          for arm in baseline candidate; do
+            git -C "$arm" submodule update --init --depth 1 -- packages/Loom tools/agent-harness
+          done
+      - name: Real official linters and generation on both revisions
+        run: |
+          set -euo pipefail
+          mkdir evidence
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess
+          names = ["lint-swift-size", "lint-deps", "lint-libraries", "lint-platform", "lint-skin-coverage", "lint-skin-branches", "lint-native-ui", "lint-screen-registrations"]
+          roots = ["baseline", "candidate"]
+          failures = False
+          metrics = []
+          for arm in roots:
+              for name in names:
+                  extra = ["--base", os.environ["BASE"]] if name == "lint-native-ui" else []
+                  p = subprocess.run(["python3", "-B", "tools/" + name, "--ci", *extra], cwd=arm, capture_output=True, text=True)
+                  pathlib.Path("evidence", arm + "-" + name + ".txt").write_text(p.stdout+p.stderr, encoding="utf-8")
+                  print(arm, name, "exit", p.returncode)
+                  if p.returncode:
+                      print(p.stdout+p.stderr)
+                      failures = True
+              metrics.append(json.loads(subprocess.check_output(["python3", "-B", "tools/lint-swift-size", "--json"],cwd=arm,text=True)))
+          unit = "packages/PlatformServices:tests"
+          print("Swift totals:", metrics[0]["total"],metrics[1]["total"],"unit:",metrics[0]["units"][unit],metrics[1]["units"][unit])
+          assert metrics[0]["total"]-metrics[1]["total"] == 15
+          assert metrics[0]["units"][unit]-metrics[1]["units"][unit] == 15
+          cap = json.loads(pathlib.Path("candidate/tools/lint-swift-size.baseline.json").read_text())
+          assert cap["total"] == metrics[1]["total"], ("global ceiling",cap["total"],metrics[1]["total"])
+          assert cap["units"][unit] == metrics[1]["units"][unit]
+          patches = []
+          for arm in roots:
+              p = subprocess.run(["python3","-B","tools/l10n","gen"],cwd=arm,capture_output=True,text=True,check=True)
+              pathlib.Path("evidence",arm+"-l10n.txt").write_text(p.stdout+p.stderr,encoding="utf-8")
+              patch = subprocess.check_output(["git","diff","--ignore-submodules=all","--binary","--no-ext-diff"],cwd=arm)
+              pathlib.Path("evidence",arm+"-generated.patch").write_bytes(patch)
+              patches.append(patch)
+              print(arm,"generated bytes",len(patch),"sha256",hashlib.sha256(patch).hexdigest())
+              if patch: print(patch.decode("utf-8","replace"))
+              if patch: failures = True
+          print("Localization patches identical:",patches[0]==patches[1])
+          if failures: raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: lint-evidence
+          path: evidence/
