@@ -1,0 +1,226 @@
+name: CodeHighlight grammar fixture native comparison
+on:
+  push:
+    branches: [qa/highlight-grammar-ab]
+permissions:
+  contents: read
+env:
+  BASE: 9bb10ac233cde3b2f082c5e0c922f74ed588c468
+  CANDIDATE: ed53e6f0d243bfe34c50c775a5f7938fe6c5e379
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: source
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Install pinned Swift from signed official release
+        if: runner.os == 'Linux'
+        working-directory: source
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          archive=swift-6.4.4-RELEASE-ubuntu24.04.tar.gz
+          url="https://download.swift.org/swift-6.4.4-release/ubuntu2404/swift-6.4.4-RELEASE/$archive"
+          install_dir="$RUNNER_TEMP/swift-6.4.4"
+          mkdir -p "$install_dir" "$RUNNER_TEMP/swift-release-keys"
+          chmod 700 "$RUNNER_TEMP/swift-release-keys"
+          curl --fail --location --retry 2 "$url" -o "$RUNNER_TEMP/$archive"
+          curl --fail --location --retry 2 "$url.sig" -o "$RUNNER_TEMP/$archive.sig"
+          curl --fail --location --retry 2 'https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x52BB7E3DE28A71BE22EC05FFEF80A866B47A981F' -o "$RUNNER_TEMP/swift-release-keys.asc"
+          gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --show-keys --with-colons "$RUNNER_TEMP/swift-release-keys.asc" | tee evidence/swift-key.txt
+          grep -Fxq 'fpr:::::::::52BB7E3DE28A71BE22EC05FFEF80A866B47A981F:' evidence/swift-key.txt
+          gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --import "$RUNNER_TEMP/swift-release-keys.asc"
+          gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --status-fd=1 --verify "$RUNNER_TEMP/$archive.sig" "$RUNNER_TEMP/$archive" 2>&1 | tee evidence/swift-signature.txt
+          sha256sum "$RUNNER_TEMP/$archive" | tee evidence/swift-archive-sha256.txt
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$install_dir"
+          mapfile -t binaries < <(find "$install_dir" -path '*/usr/bin/swift' -print)
+          test "${#binaries[@]}" -eq 1
+          bin_dir="$(dirname "${binaries[0]}")"
+          test -x "$bin_dir/swift"
+          "$bin_dir/swift" --version | tee evidence/installed-swift.txt
+          grep -q 'Swift version 6.4.4' evidence/installed-swift.txt
+          echo "$bin_dir" >> "$GITHUB_PATH"
+          echo "PINNED_SWIFT_BIN=$bin_dir" >> "$GITHUB_ENV"
+          rm "$RUNNER_TEMP/$archive" "$RUNNER_TEMP/$archive.sig"
+      - name: Install Swift on Windows
+        if: runner.os == 'Windows'
+        uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+      - name: Verify real inputs and native toolchain
+        working-directory: source
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          test "$(git rev-parse HEAD^)" = "$CANDIDATE"
+          test "$(git rev-parse "$CANDIDATE^")" = "$BASE"
+          swift --version | tee evidence/swift.txt
+          grep -q 'Swift version 6.4.4' evidence/swift.txt
+          git config --global url.https://github.com/.insteadOf git@github.com:
+          python -B tools/test-linux-parsers CodeHighlightXPCTests --submodules | tr -d '\r' | tee evidence/required-submodules.txt
+          diff -u <(printf '%s\n' packages/Loom submodules/libprisma) evidence/required-submodules.txt
+          git submodule update --init --depth 1 -- packages/Loom submodules/libprisma
+          test "$(git -C packages/Loom rev-parse HEAD)" = "$(git ls-tree HEAD packages/Loom | awk '{print $3}')"
+          test "$(git -C submodules/libprisma rev-parse HEAD)" = eabb8296cc65a83929d733afe6265f13da5f6b41
+          test "$(git -C submodules/libprisma hash-object libprisma/grammars.dat)" = 1e4a0e1ace68bc9bc1f1297fdf7830176864b96e
+          test "$(wc -c < submodules/libprisma/libprisma/grammars.dat)" = 632528
+          git submodule status packages/Loom submodules/libprisma | tee evidence/submodules.txt
+          sha256sum submodules/libprisma/libprisma/grammars.dat | tee evidence/grammar-sha256.txt
+          rustup toolchain install 1.96.1 --profile minimal --component rustfmt --component clippy
+          (cd rust/app && rustc --version && cargo --version) | tee evidence/rust.txt
+          grep -q 'rustc 1.96.1' evidence/rust.txt
+      - name: Actual official parser suite on stock and candidate
+        working-directory: source
+        run: |
+          set -euo pipefail
+          unset TELEGRAM_ENGINE LOOM_RUST_LIBRARY LOOM_PORTABLE
+          dir=packages/TelegramXPC/Tests/CodeHighlightXPCTests
+          for arm in stock candidate; do
+            if [ "$arm" = stock ]; then
+              git checkout --detach "$BASE"
+              test "$(git hash-object "$dir/CodeHighlightProcessTests.swift")" = b8085ea3fe05d7d6a9dd31f111a009aa7df5c59b
+              test "$(git hash-object "$dir/CodeHighlightServiceTests.swift")" = 82a2e67ee208fb81fbc95e6a177285df608bfc6c
+              test "$(git hash-object "$dir/CodeHighlightWindowsProcessTests.swift")" = f047c5d2b8fee3964789a70808db3350f75d8e0d
+              test ! -f "$dir/CodeHighlightGrammarFixture.swift"
+            else
+              git checkout --detach "$CANDIDATE"
+              test "$(git hash-object "$dir/CodeHighlightProcessTests.swift")" = 3ebbed06e26b6ffeeb460f6d4c565fdb55d4619d
+              test "$(git hash-object "$dir/CodeHighlightServiceTests.swift")" = fa6d138fef5a82be612f4617e6379fa1850170f5
+              test "$(git hash-object "$dir/CodeHighlightWindowsProcessTests.swift")" = 9fa5eadced9aa4e4a138fab75b9ff1dac60e3d1f
+              test "$(git hash-object "$dir/CodeHighlightGrammarFixture.swift")" = 545984eae90a47855944f0af36a404be137a0125
+            fi
+            test "$(git hash-object "$dir/CodeHighlightClientTests.swift")" = d49c7b1b8ffcd3027fca07916a8f8edc1e10affe
+            test "$(git -C submodules/libprisma hash-object libprisma/grammars.dat)" = 1e4a0e1ace68bc9bc1f1297fdf7830176864b96e
+            git rev-parse HEAD | tee "evidence/$arm-commit.txt"
+            rm -rf .build/linux-parsers/CodeHighlightXPCTests .build/windows-parsers/CodeHighlightXPCTests
+            set +e
+            python -B tools/test-linux-parsers CodeHighlightXPCTests > "evidence/$arm-suite.log" 2>&1
+            rc=$?
+            set -e
+            cat "evidence/$arm-suite.log"
+            echo "$rc" > "evidence/$arm-suite.exit"
+            mkdir -p "evidence/$arm-xml"
+            for f in .build/*-parsers/CodeHighlightXPCTests*.xml; do [ ! -f "$f" ] || cp "$f" "evidence/$arm-xml/"; done
+            find .build -type f \( -name CodeHighlightService -o -name CodeHighlightService.exe \) -print | tee "evidence/$arm-helper.txt"
+            test "$rc" -eq 0
+            test -s "evidence/$arm-helper.txt"
+          done
+          python -B - <<'PY'
+          import hashlib,pathlib,sys,xml.etree.ElementTree as ET
+          expected_count=12 if sys.platform=='win32' else 14
+          expected_digest='2f1e9617b86c8138cfcac48f906c507e48562a8ce9ca305fcf6b2fc7be421051' if sys.platform=='win32' else 'c5702b9c529e9f17fe2cae98da7ee6165273d2b92c139a12accd158dcb2cf221'
+          def cases(arm):
+            ids=[]
+            for p in pathlib.Path('evidence',arm+'-xml').glob('CodeHighlightXPCTests*.xml'):
+              for c in ET.parse(p).iter('testcase'):
+                assert all(c.find(x) is None for x in ('failure','error','skipped')),ET.tostring(c)
+                ids.append(c.get('classname','').split('.')[-1]+'.'+c.attrib['name'])
+            ids.sort()
+            print(arm,repr(ids))
+            digest=hashlib.sha256('\n'.join(ids).encode()).hexdigest()
+            print(arm,len(ids),'actual tests, no failures or skips',digest)
+            pathlib.Path('evidence',arm+'-ids.txt').write_text('\n'.join(ids))
+            assert len(ids)==len(set(ids))==expected_count
+            assert digest==expected_digest,(digest,expected_digest)
+            return ids
+          assert cases('stock')==cases('candidate')
+          PY
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: highlight-native-${{ matrix.os }}
+          path: |
+            source/evidence/*.txt
+            source/evidence/*.log
+            source/evidence/*.exit
+            source/evidence/*-xml/*.xml
+          if-no-files-found: warn
+          retention-days: 7
+  lints:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.BASE }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.CANDIDATE }}
+          path: candidate
+          persist-credentials: false
+      - name: Fetch lint prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C base rev-parse HEAD)" = "$BASE"
+          test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE"
+          git config --global url.https://github.com/.insteadOf git@github.com:
+          for arm in base candidate; do
+            git -C "$arm" submodule update --init --depth 1 -- packages/Loom tools/agent-harness
+          done
+      - name: Actual official lints and localization A/B
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p lint-evidence
+          python3 -B - <<'PY'
+          import hashlib,json,os,pathlib,subprocess
+          evidence=pathlib.Path('lint-evidence')
+          names=['lint-swift-size','lint-deps','lint-libraries','lint-platform','lint-skin-coverage','lint-skin-branches','lint-native-ui','lint-screen-registrations']
+          statuses={}
+          bad=False
+          counts=[]
+          patches=[]
+          for arm in ['base','candidate']:
+            counts.append(json.loads(subprocess.check_output(['python3','-B','tools/lint-swift-size','--json'],cwd=arm)))
+            (evidence/(arm+'-size-counts.json')).write_text(json.dumps(counts[-1],indent=2))
+          print('Swift total',counts[0]['total'],counts[1]['total'],'test unit',counts[0]['units']['packages/TelegramXPC:tests'],counts[1]['units']['packages/TelegramXPC:tests'])
+          assert counts[0]['total']-counts[1]['total']==6
+          expected=dict(counts[0]['units']);expected['packages/TelegramXPC:tests']-=6
+          assert counts[1]['units']==expected
+          for name in names:
+            vals=[]
+            for arm in ['base','candidate']:
+              extra=['--base',os.environ['BASE']] if name=='lint-native-ui' else []
+              proc=subprocess.run(['python3','-B','tools/'+name,'--ci',*extra],cwd=arm,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+              (evidence/(arm+'-'+name+'.log')).write_bytes(proc.stdout)
+              vals.append(proc.returncode)
+              print(name,arm,'exit',proc.returncode)
+              if proc.returncode:
+                print(proc.stdout.decode(errors='replace'))
+                bad=True
+            statuses[name]=vals
+          for arm in ['base','candidate']:
+            proc=subprocess.run(['python3','-B','tools/l10n','gen'],cwd=arm,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+            (evidence/(arm+'-l10n.log')).write_bytes(proc.stdout)
+            patch=subprocess.check_output(['git','diff','--binary','--ignore-submodules=all'],cwd=arm)
+            (evidence/(arm+'-l10n.patch')).write_bytes(patch)
+            patches.append(patch)
+            print(arm,'l10n exit',proc.returncode,'patch bytes',len(patch),'SHA256',hashlib.sha256(patch).hexdigest())
+            if proc.returncode or patch: bad=True
+          assert patches[0]==patches[1]
+          (evidence/'statuses.json').write_text(json.dumps(statuses,indent=2))
+          if bad: raise SystemExit(1)
+          PY
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: highlight-lint-evidence
+          path: lint-evidence/
+          if-no-files-found: warn
+          retention-days: 7
