@@ -1,0 +1,252 @@
+name: BoundedInflate missing parser suites native verification
+on:
+  push:
+    branches: [qa/boundedinflate-parser-suites]
+permissions:
+  contents: read
+env:
+  BASE: c105c82782241429c4bd80bc4b6d654de8d667b5
+  CANDIDATE: 13c44cdf50da0ec99c456706fecd1b1b474e8630
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: source
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Install pinned Swift from signed official release
+        if: runner.os == 'Linux'
+        working-directory: source
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          archive=swift-6.4.4-RELEASE-ubuntu24.04.tar.gz
+          url="https://download.swift.org/swift-6.4.4-release/ubuntu2404/swift-6.4.4-RELEASE/$archive"
+          install_dir="$RUNNER_TEMP/swift-6.4.4"
+          mkdir -p "$install_dir" "$RUNNER_TEMP/swift-release-keys"
+          chmod 700 "$RUNNER_TEMP/swift-release-keys"
+          curl --fail --location --retry 2 "$url" -o "$RUNNER_TEMP/$archive"
+          curl --fail --location --retry 2 "$url.sig" -o "$RUNNER_TEMP/$archive.sig"
+          curl --fail --location --retry 2 'https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x52BB7E3DE28A71BE22EC05FFEF80A866B47A981F' -o "$RUNNER_TEMP/swift-release-keys.asc"
+          gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --show-keys --with-colons "$RUNNER_TEMP/swift-release-keys.asc" | tee evidence/swift-key.txt
+          grep -Fxq 'fpr:::::::::52BB7E3DE28A71BE22EC05FFEF80A866B47A981F:' evidence/swift-key.txt
+          gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --import "$RUNNER_TEMP/swift-release-keys.asc"
+          gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --status-fd=1 --verify "$RUNNER_TEMP/$archive.sig" "$RUNNER_TEMP/$archive" 2>&1 | tee evidence/swift-signature.txt
+          sha256sum "$RUNNER_TEMP/$archive" | tee evidence/swift-archive-sha256.txt
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$install_dir"
+          mapfile -t binaries < <(find "$install_dir" -path '*/usr/bin/swift' -print)
+          test "${#binaries[@]}" -eq 1
+          bin_dir="$(dirname "${binaries[0]}")"
+          test -x "$bin_dir/swift"
+          "$bin_dir/swift" --version | tee evidence/installed-swift.txt
+          grep -q 'Swift version 6.4.4' evidence/installed-swift.txt
+          echo "$bin_dir" >> "$GITHUB_PATH"
+          echo "PINNED_SWIFT_BIN=$bin_dir" >> "$GITHUB_ENV"
+          rm "$RUNNER_TEMP/$archive" "$RUNNER_TEMP/$archive.sig"
+      - name: Install Swift on Windows
+        if: runner.os == 'Windows'
+        uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+      - name: Verify real source and reproduce missing suite registration
+        working-directory: source
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          test "$(git rev-parse HEAD^)" = "$CANDIDATE"
+          test "$(git rev-parse "$CANDIDATE^")" = "$BASE"
+          swift --version | tee evidence/swift.txt
+          grep -q 'Swift version 6.4.4' evidence/swift.txt
+          git config --global url.https://github.com/.insteadOf git@github.com:
+          git checkout --detach "$BASE"
+          test "$(git hash-object tools/test-linux-parsers)" = 901ba8fd1c658c8ae90f0d48ef0db2b7f1c041d8
+          test "$(git hash-object tools/tests/test_linux_parsers.py)" = 6b8735a5a1fb5198cd35af555d328419121a4da0
+          for suite in UpdateDeltaTests WalletBackupEnvelopesTests; do
+            set +e
+            python -B tools/test-linux-parsers "$suite" --submodules > "evidence/stock-$suite.log" 2>&1
+            rc=$?
+            set -e
+            cat "evidence/stock-$suite.log"
+            test "$rc" -eq 2
+            grep -q "unknown suite: $suite" "evidence/stock-$suite.log"
+          done
+          git show "$CANDIDATE:tools/tests/test_linux_parsers.py" > tools/tests/test_linux_parsers.py
+          set +e
+          python -B -m unittest discover -s tools/tests -p test_linux_parsers.py -k test_bridge_sources_follow_selected_suite_and_shard_without_a_toolchain > evidence/stock-new-regression.log 2>&1
+          rc=$?
+          set -e
+          cat evidence/stock-new-regression.log
+          test "$rc" -ne 0
+          grep -q 'unknown suite: UpdateDeltaTests' evidence/stock-new-regression.log
+          grep -q 'unknown suite: WalletBackupEnvelopesTests' evidence/stock-new-regression.log
+          git restore tools/tests/test_linux_parsers.py
+          git checkout --detach "$CANDIDATE"
+          test "$(git hash-object tools/test-linux-parsers)" = 7cf35da079f093bebf1d4353cc1eaefc05c652d4
+          test "$(git hash-object tools/tests/test_linux_parsers.py)" = 4f6b01a5e5055542eaef48da34bb4bc86adb9714
+          test "$(git hash-object packages/BoundedInflate/Package.swift)" = d2f6530bfa7cf0096e7e3374a204cc6d460ca71b
+          test "$(git hash-object packages/BoundedInflate/Tests/UpdateDeltaTests/UpdateDeltaTests.swift)" = 5ebed32c4138a082570aa12f65d7d25d40b98670
+          test "$(git hash-object packages/BoundedInflate/Tests/WalletBackupEnvelopesTests/WalletBackupEnvelopesTests.swift)" = ded9c09691218015c7422b0d2a6b7439ff9ffe68
+          python -B tools/test-linux-parsers UpdateDeltaTests --submodules | tr -d '\r' | tee evidence/update-submodules.txt
+          diff -u <(printf '%s\n' packages/Loom) evidence/update-submodules.txt
+          python -B tools/test-linux-parsers WalletBackupEnvelopesTests --submodules | tr -d '\r' | tee evidence/wallet-submodules.txt
+          test ! -s evidence/wallet-submodules.txt
+          git diff --check "$BASE" "$CANDIDATE"
+      - name: Native wallet backup tests without Loom or Rust bridge
+        working-directory: source
+        run: |
+          set -euo pipefail
+          unset TELEGRAM_ENGINE LOOM_RUST_LIBRARY LOOM_PORTABLE
+          test ! -f packages/Loom/Package.swift
+          test ! -d rust/app/build
+          set +e
+          python -B tools/test-linux-parsers WalletBackupEnvelopesTests > evidence/wallet-suite.log 2>&1
+          rc=$?
+          set -e
+          cat evidence/wallet-suite.log
+          test "$rc" -eq 0
+          grep -Fq "WalletBackupEnvelopesTests covers ContentDigest, WalletBackupEnvelopes" evidence/wallet-suite.log
+          test ! -d rust/app/build
+      - name: Native updater tests with real pinned Rust bridge
+        working-directory: source
+        run: |
+          set -euo pipefail
+          unset TELEGRAM_ENGINE LOOM_RUST_LIBRARY LOOM_PORTABLE
+          git submodule update --init --depth 1 -- packages/Loom
+          test "$(git -C packages/Loom rev-parse HEAD)" = "$(git ls-tree HEAD packages/Loom | awk '{print $3}')"
+          git submodule status packages/Loom | tee evidence/submodules.txt
+          rustup toolchain install 1.96.1 --profile minimal --component rustfmt --component clippy
+          (cd rust/app && rustc --version && cargo --version) | tee evidence/rust.txt
+          grep -q 'rustc 1.96.1' evidence/rust.txt
+          set +e
+          python -B tools/test-linux-parsers UpdateDeltaTests > evidence/update-suite.log 2>&1
+          rc=$?
+          set -e
+          cat evidence/update-suite.log
+          test "$rc" -eq 0
+          grep -Fq "UpdateDeltaTests covers BoundedInflate, ContentDigest, UpdateDelta" evidence/update-suite.log
+          test -d rust/app/build
+      - name: Verify actual XML IDs and complete runner regression
+        working-directory: source
+        run: |
+          set -euo pipefail
+          python -B - <<'PY'
+          import hashlib,pathlib,sys,xml.etree.ElementTree as ET
+          root=pathlib.Path('.build',('windows' if sys.platform=='win32' else 'linux')+'-parsers')
+          suites={'WalletBackupEnvelopesTests':(12,'d5d6bba91ac484d65bff193282002f69ce2e9d48062ee2d89045d5d2c6067fd2'),'UpdateDeltaTests':(9,'0aac4dc89db9537008a21ca513011b424a06302b2e81a721a75feb6f05382ba1')}
+          combined=[]
+          for suite,(expected,sha) in suites.items():
+            ids=[]
+            for p in root.glob(suite+'*.xml'):
+              for c in ET.parse(p).iter('testcase'):
+                assert not any(c.find(x) is not None for x in ('failure','error','skipped')),ET.tostring(c)
+                ids.append(c.get('classname','').split('.')[-1]+'.'+c.attrib['name'])
+            ids.sort()
+            digest=hashlib.sha256('\n'.join(ids).encode()).hexdigest()
+            print(suite,len(ids),'actual no failures or skips',digest,ids)
+            assert len(ids)==len(set(ids))==expected and digest==sha
+            combined.extend(ids)
+            pathlib.Path('evidence',suite+'-ids.txt').write_text('\n'.join(ids))
+          assert hashlib.sha256('\n'.join(sorted(combined)).encode()).hexdigest()=='82fc10428c6e21ecc8ecd9aecf4ba52f6fa45a248e5727ae42fb109357733264'
+          PY
+          python -B -m unittest discover -s tools/tests -p test_linux_parsers.py -v > evidence/candidate-python.log 2>&1
+          cat evidence/candidate-python.log
+          git checkout --detach "$BASE"
+          python -B -m unittest discover -s tools/tests -p test_linux_parsers.py -v > evidence/base-python.log 2>&1
+          cat evidence/base-python.log
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: boundedinflate-native-${{ matrix.os }}
+          path: |
+            source/evidence/
+            source/.build/*-parsers/UpdateDeltaTests*.xml
+            source/.build/*-parsers/WalletBackupEnvelopesTests*.xml
+          if-no-files-found: warn
+          retention-days: 7
+  lints:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.BASE }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 4
+          path: candidate
+          persist-credentials: false
+      - name: Fetch lint prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C base rev-parse HEAD)" = "$BASE"
+          test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE"
+          git config --global url.https://github.com/.insteadOf git@github.com:
+          for arm in base candidate; do
+            git -C "$arm" submodule update --init --depth 1 -- packages/Loom tools/agent-harness
+          done
+      - name: Actual official lints and localization A/B
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p lint-evidence
+          python3 -B - <<'PY'
+          import hashlib,json,os,pathlib,subprocess
+          evidence=pathlib.Path('lint-evidence')
+          names=['lint-swift-size','lint-deps','lint-libraries','lint-platform','lint-skin-coverage','lint-skin-branches','lint-native-ui','lint-screen-registrations']
+          statuses={}
+          bad=False
+          counts=[]
+          patches=[]
+          for arm in ['base','candidate']:
+            counts.append(json.loads(subprocess.check_output(['python3','-B','tools/lint-swift-size','--json'],cwd=arm)))
+            (evidence/(arm+'-size-counts.json')).write_text(json.dumps(counts[-1],indent=2))
+          print('Swift total',counts[0]['total'],counts[1]['total'])
+          assert counts[0]['total']==counts[1]['total']
+          assert counts[0]['units']==counts[1]['units']
+          for name in names:
+            vals=[]
+            for arm in ['base','candidate']:
+              extra=['--base',os.environ['BASE']] if name=='lint-native-ui' else []
+              proc=subprocess.run(['python3','-B','tools/'+name,'--ci',*extra],cwd=arm,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+              (evidence/(arm+'-'+name+'.log')).write_bytes(proc.stdout)
+              vals.append(proc.returncode)
+              print(name,arm,'exit',proc.returncode)
+              if proc.returncode:
+                print(proc.stdout.decode(errors='replace'))
+                bad=True
+            statuses[name]=vals
+          for arm in ['base','candidate']:
+            proc=subprocess.run(['python3','-B','tools/l10n','gen'],cwd=arm,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+            (evidence/(arm+'-l10n.log')).write_bytes(proc.stdout)
+            patch=subprocess.check_output(['git','diff','--binary','--ignore-submodules=all'],cwd=arm)
+            (evidence/(arm+'-l10n.patch')).write_bytes(patch)
+            patches.append(patch)
+            print(arm,'l10n exit',proc.returncode,'patch bytes',len(patch),'SHA256',hashlib.sha256(patch).hexdigest())
+            if proc.returncode or patch: bad=True
+          assert patches[0]==patches[1]
+          (evidence/'statuses.json').write_text(json.dumps(statuses,indent=2))
+          if bad: raise SystemExit(1)
+          PY
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: highlight-lint-evidence
+          path: lint-evidence/
+          if-no-files-found: warn
+          retention-days: 7
