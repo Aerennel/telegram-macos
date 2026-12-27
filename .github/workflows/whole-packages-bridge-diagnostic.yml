@@ -1,0 +1,122 @@
+name: Diagnose whole-package Rust bridge prerequisite
+on:
+  push:
+    branches: [qa/whole-packages-bridge-diagnostic]
+permissions:
+  contents: read
+env:
+  BASE: 283cd92120f855dc644f01e9c50560f6e6a26fda
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: source
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Install pinned Swift from signed official release
+        working-directory: source
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          archive=swift-6.4.4-RELEASE-ubuntu24.04.tar.gz
+          url="https://download.swift.org/swift-6.4.4-release/ubuntu2404/swift-6.4.4-RELEASE/$archive"
+          install_dir="$RUNNER_TEMP/swift-6.4.4"
+          mkdir -p "$install_dir" "$RUNNER_TEMP/swift-release-keys"
+          chmod 700 "$RUNNER_TEMP/swift-release-keys"
+          curl --fail --location --retry 2 "$url" -o "$RUNNER_TEMP/$archive"
+          curl --fail --location --retry 2 "$url.sig" -o "$RUNNER_TEMP/$archive.sig"
+          curl --fail --location --retry 2 'https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x52BB7E3DE28A71BE22EC05FFEF80A866B47A981F' -o "$RUNNER_TEMP/swift-release-keys.asc"
+          gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --show-keys --with-colons "$RUNNER_TEMP/swift-release-keys.asc" | tee evidence/swift-key.txt
+          grep -Fxq 'fpr:::::::::52BB7E3DE28A71BE22EC05FFEF80A866B47A981F:' evidence/swift-key.txt
+          gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --import "$RUNNER_TEMP/swift-release-keys.asc"
+          gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --status-fd=1 --verify "$RUNNER_TEMP/$archive.sig" "$RUNNER_TEMP/$archive" 2>&1 | tee evidence/swift-signature.txt
+          sha256sum "$RUNNER_TEMP/$archive" | tee evidence/swift-archive-sha256.txt
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$install_dir"
+          mapfile -t binaries < <(find "$install_dir" -path '*/usr/bin/swift' -print)
+          test "${#binaries[@]}" -eq 1
+          bin_dir="$(dirname "${binaries[0]}")"
+          test -x "$bin_dir/swift"
+          "$bin_dir/swift" --version | tee evidence/installed-swift.txt
+          grep -q 'Swift version 6.4.4' evidence/installed-swift.txt
+          echo "$bin_dir" >> "$GITHUB_PATH"
+          echo "PINNED_SWIFT_BIN=$bin_dir" >> "$GITHUB_ENV"
+          rm "$RUNNER_TEMP/$archive" "$RUNNER_TEMP/$archive.sig"
+      - name: Verify genuine stock inputs
+        working-directory: source
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          test "$(git rev-parse HEAD^)" = "$BASE"
+          git checkout --detach "$BASE"
+          test "$(git hash-object tools/test-linux-packages)" = a8769732d7834c36bc4bb7fefc0dec5577d8b6e9
+          test "$(git hash-object packages/FoundationUtils/Package.swift)" = 9cdc54883f9d100e227df69a1b5fe41332bf100e
+          test "$(git hash-object packages/TelegramRust/Package.swift)" = b0112ebf740a75ebac292e6ef9b54bfc29ac40f1
+          test "$(git hash-object packages/LoomTelegram/Package.swift)" = 90fd6f58beb51b540ef1fd151c42a591655559e6
+          test "$(git hash-object rust/app/build.sh)" = c39d1f7774ae72a07ffab481604d5eff6674b88d
+          git config --global url.https://github.com/.insteadOf git@github.com:
+          git submodule update --init --depth 1 -- packages/Loom
+          test "$(git -C packages/Loom rev-parse HEAD)" = "$(git ls-tree HEAD packages/Loom | awk '{print $3}')"
+          git submodule status packages/Loom | tee evidence/submodules.txt
+          rustup toolchain install 1.96.1 --profile minimal --component rustfmt --component clippy
+          (cd rust/app && rustc --version && cargo --version) | tee evidence/rust.txt
+          swift --version | tee evidence/swift.txt
+          test ! -f rust/app/build/libloom_bridge.a
+      - name: Measure exact stock runner before and after the canonical prerequisite
+        working-directory: source
+        run: |
+          set -euo pipefail
+          unset TELEGRAM_ENGINE LOOM_RUST_LIBRARY LOOM_PORTABLE
+          for arm in stock prepared; do
+            if [ "$arm" = stock ]; then
+              test ! -f rust/app/build/libloom_bridge.a
+            else
+              bash rust/app/build.sh > evidence/bridge-build.log 2>&1 || { cat evidence/bridge-build.log; exit 1; }
+              cat evidence/bridge-build.log
+              test -s rust/app/build/libloom_bridge.a
+              sha256sum rust/app/build/libloom_bridge.a | tee evidence/bridge-sha256.txt
+            fi
+            for pkg in HotKey FoundationUtils LoomTelegram; do
+              if [ "$arm" = stock ]; then test ! -f rust/app/build/libloom_bridge.a; fi
+              rm -rf ".build/linux-packages/$pkg"
+              set +e
+              python -B tools/test-linux-packages "$pkg" > "evidence/$arm-$pkg.log" 2>&1
+              rc=$?
+              set -e
+              echo "$rc" | tee "evidence/$arm-$pkg.exit"
+              tail -n 120 "evidence/$arm-$pkg.log"
+              if [ -d ".build/linux-packages/$pkg" ]; then
+                find ".build/linux-packages/$pkg" -type f \( -name AppUpdatesProbe -o -name loom-screens \) -print | tee "evidence/$arm-$pkg-products.txt"
+              else
+                : > "evidence/$arm-$pkg-products.txt"
+              fi
+            done
+          done
+          python -B - <<'PY'
+          import pathlib,re
+          evidence=pathlib.Path('evidence')
+          def rc(arm,pkg): return int((evidence/f'{arm}-{pkg}.exit').read_text())
+          def output(arm,pkg): return (evidence/f'{arm}-{pkg}.log').read_text(errors='replace')
+          for pkg in ('HotKey','FoundationUtils','LoomTelegram'):
+            print(pkg,'stock',rc('stock',pkg),'prepared',rc('prepared',pkg))
+          assert rc('stock','HotKey')==rc('prepared','HotKey')==0
+          found=[]
+          for pkg in ('FoundationUtils','LoomTelegram'):
+            if rc('stock',pkg)!=0 and re.search(r'(cannot find -lloom_bridge|library not found for -lloom_bridge|unable to find library -lloom_bridge|undefined reference.*loom_|libloom_bridge[.]a.*missing)',output('stock',pkg)):
+              if rc('prepared',pkg)==0 and (evidence/f'prepared-{pkg}-products.txt').read_text().strip() and '1 of 1 packages build whole' in output('prepared',pkg):
+                found.append(pkg)
+          print('VERIFIED prerequisite effect only for',found)
+          assert found, 'No clean prerequisite-only reproduction yet'
+          PY
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: whole-packages-diagnostic
+          path: source/evidence/
+          retention-days: 7
+          if-no-files-found: warn
