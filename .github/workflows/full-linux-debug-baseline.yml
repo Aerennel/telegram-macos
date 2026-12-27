@@ -42,14 +42,35 @@ jobs:
             libfontconfig-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwebkit2gtk-4.1-dev \
             libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev xvfb xauth xdotool fonts-dejavu-core mesa-vulkan-drivers
           df -h
-      - name: Install pinned Swift
-        uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
-        with:
-          swift-version: swift-6.4.4-release
-          swift-build: 6.4.4-RELEASE
+      - name: Install pinned Swift from signed official release
+        run: |
+          set -euo pipefail
+          archive=swift-6.4.4-RELEASE-ubuntu24.04.tar.gz
+          url="https://download.swift.org/swift-6.4.4-release/ubuntu2404/swift-6.4.4-RELEASE/$archive"
+          install_dir="$RUNNER_TEMP/swift-6.4.4"
+          mkdir -p "$install_dir" "$RUNNER_TEMP/swift-release-keys"
+          chmod 700 "$RUNNER_TEMP/swift-release-keys"
+          curl --fail --location --retry 2 "$url" -o "$RUNNER_TEMP/$archive"
+          curl --fail --location --retry 2 "$url.sig" -o "$RUNNER_TEMP/$archive.sig"
+          curl --fail --location --retry 2 https://swift.org/keys/all-keys.asc -o "$RUNNER_TEMP/swift-release-keys.asc"
+          gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --import "$RUNNER_TEMP/swift-release-keys.asc"
+          gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --status-fd=1 --verify "$RUNNER_TEMP/$archive.sig" "$RUNNER_TEMP/$archive" 2>&1 | tee evidence/swift-signature.txt
+          sha256sum "$RUNNER_TEMP/$archive" | tee evidence/swift-archive-sha256.txt
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$install_dir"
+          mapfile -t binaries < <(find "$install_dir" -path '*/usr/bin/swift' -print)
+          test "${#binaries[@]}" -eq 1
+          bin_dir="$(dirname "${binaries[0]}")"
+          test -x "$bin_dir/swift"
+          "$bin_dir/swift" --version | tee evidence/installed-swift.txt
+          grep -q 'Swift version 6.4.4' evidence/installed-swift.txt
+          echo "$bin_dir" >> "$GITHUB_PATH"
+          echo "PINNED_SWIFT_BIN=$bin_dir" >> "$GITHUB_ENV"
+          rm "$RUNNER_TEMP/$archive" "$RUNNER_TEMP/$archive.sig"
       - name: Verify toolchain and real property-list converter
         run: |
           set -euo pipefail
+          export PATH="$PINNED_SWIFT_BIN:$PATH"
+          test "$(command -v swift)" = "$PINNED_SWIFT_BIN/swift"
           swift --version | tee evidence/compilers.txt
           grep -q 'Swift version 6.4.4' evidence/compilers.txt
           rustup --version | tee -a evidence/compilers.txt
