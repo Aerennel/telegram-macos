@@ -1,0 +1,100 @@
+name: Parser bridge baseline reproduction
+on:
+  push:
+    branches: [qa/parser-bridge-baseline]
+permissions:
+  contents: read
+env:
+  BASE: bb717bd0637d7105074f1f2373c41fdcd0116564
+  SWIFT_IMAGE: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
+jobs:
+  reproduce:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.BASE }}
+          persist-credentials: false
+      - name: Install pinned Swift on Windows
+        if: runner.os == 'Windows'
+        uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+      - name: Verify source and absent bridge
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir evidence
+          git rev-parse HEAD | tee evidence/revision.txt
+          test "$(git rev-parse HEAD)" = "$BASE"
+          python -B tools/test-linux-parsers --submodules BoundedInflateTests | tee evidence/stock-submodules.txt
+          test ! -s evidence/stock-submodules.txt
+          test ! -e rust/app/build/libloom_bridge.a
+          test ! -e rust/app/build/loom_bridge.lib
+      - name: Reproduce actual stock runner using stock Swift container
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull --quiet "$SWIFT_IMAGE"
+          prefix="docker run --rm --network none --user $(id -u):$(id -g) --env HOME=/tmp --volume $PWD:$PWD --workdir $PWD $SWIFT_IMAGE"
+          docker run --rm --network none "$SWIFT_IMAGE" swift --version | tee evidence/Swift.txt
+          grep -q 'Swift version 6.4.4' evidence/Swift.txt
+          python3 -B tools/test-linux-parsers ContentDigestTests --prefix "$prefix" 2>&1 | tee evidence/control.log
+          set +e
+          python3 -B tools/test-linux-parsers BoundedInflateTests --prefix "$prefix" >evidence/broken.log 2>&1
+          rc=$?
+          set -e
+          cat evidence/broken.log
+          echo "$rc" >evidence/stock-exit.txt
+          test "$rc" -ne 0
+          grep -Ei 'cannot find -lloom_bridge|unable to find library -lloom_bridge|library not found for -lloom_bridge' evidence/broken.log
+      - name: Reproduce actual stock runner on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          swift --version | Tee-Object evidence/Swift.txt
+          if ($LASTEXITCODE -ne 0 -or (Get-Content evidence/Swift.txt -Raw) -notmatch '6\.4\.4') { throw 'Wrong Swift release' }
+          python -B tools/test-linux-parsers ContentDigestTests 2>&1 | Tee-Object evidence/control.log
+          if ($LASTEXITCODE -ne 0) { throw 'Control failed' }
+          python -B tools/test-linux-parsers BoundedInflateTests 2>&1 | Tee-Object evidence/broken.log
+          $rc = $LASTEXITCODE
+          Set-Content evidence/stock-exit.txt $rc
+          if ($rc -eq 0) { throw 'No stock regression' }
+          if ((Get-Content evidence/broken.log -Raw) -notmatch '(?i)(cannot open input file.*loom_bridge|could not open.*loom_bridge|cannot find.*loom_bridge|unable to find library.*loom_bridge)') { throw 'Not the expected missing bridge error' }
+      - name: Confirm stock dependency and result
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import pathlib,re,sys,xml.etree.ElementTree as ET
+          report=pathlib.Path('.build')/('windows-parsers' if sys.platform=='win32' else 'linux-parsers')/'ContentDigestTests.xml'
+          ids=[]
+          for path in (report,report.with_name(report.stem+'-swift-testing.xml')):
+              if path.is_file():
+                  for case in ET.parse(path).iter('testcase'):
+                      assert case.find('failure') is None and case.find('error') is None, ET.tostring(case)
+                      ids.append(case.get('classname','')+'/'+case.attrib['name'])
+          assert ids and len(ids)==len(set(ids)), ids
+          print('Control test count:',len(ids))
+          pathlib.Path('evidence/control-ids.txt').write_text('\n'.join(sorted(ids))+'\n')
+          assert not (pathlib.Path('rust/app/build')/'libloom_bridge.a').exists()
+          assert not (pathlib.Path('rust/app/build')/'loom_bridge.lib').exists()
+          PY
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: parser-stock-${{ matrix.os }}
+          path: |
+            evidence/
+            .build/*-parsers/*Tests*.xml
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 7
