@@ -1,0 +1,83 @@
+name: Check Linux oldest-system packaging tests R2
+on:
+  push:
+    branches: [qa/cxxabi-floor-packaging-r2]
+permissions:
+  contents: read
+env:
+  BASE: 39f34ec10ebc4dc817574980485ff135e59b8149
+  CANDIDATE: 7a20c8cb2b1e8dee21753d0aed820073effbddea
+jobs:
+  packaging-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - if: runner.os == 'Windows'
+        shell: bash
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+      - name: Prepare real Swift plutil and verify a UTF-16 strings conversion
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python -B -X utf8 .github/qa/prepare_plutil.py evidence
+      - name: Run every packaging test on both exact revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$CANDIDATE"
+          test "$(git rev-parse HEAD^^)" = "$BASE"
+          mkdir -p evidence
+          command -v plutil
+          python -B -X utf8 - <<'PY'
+          import json, os, pathlib, subprocess, sys
+          e=pathlib.Path('evidence').resolve()
+          statuses={}
+          ids={}
+          for arm,rev in [('base',os.environ['BASE']),('candidate',os.environ['CANDIDATE'])]:
+              subprocess.run(['git','checkout','--detach',rev],check=True)
+              assert subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()==rev
+              program="""import json,pathlib,sys,unittest
+          def cases(s):
+              for t in s:
+                  if isinstance(t,unittest.TestSuite): yield from cases(t)
+                  else: yield t.id()
+          s=unittest.defaultTestLoader.discover('tools/package-app',pattern='test_*.py')
+          ids=sorted(cases(s))
+          assert len(ids)==len(set(ids)) and len(ids)>100,ids
+          r=unittest.TextTestRunner(verbosity=2).run(s)
+          pathlib.Path(sys.argv[1]).write_text(json.dumps({'ids':ids,'run':r.testsRun,'skipped':[(t.id(),why) for t,why in r.skipped],'failed':[t.id() for t,_ in r.failures+r.errors]},indent=2))
+          sys.exit(not r.wasSuccessful())
+          """
+              p=subprocess.run([sys.executable,'-B','-X','utf8','-c',program,str(e/(arm+'.json'))],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+              (e/(arm+'.log')).write_bytes(p.stdout)
+              sys.stdout.buffer.write(p.stdout); sys.stdout.flush()
+              statuses[arm]=p.returncode
+              if (e/(arm+'.json')).exists(): ids[arm]=json.loads((e/(arm+'.json')).read_text())['ids']
+          if len(ids)==2:
+              old=set(ids['base']); new=set(ids['candidate'])
+              print('Removed IDs:',sorted(old-new),'Added IDs:',sorted(new-old))
+              assert not old-new
+          print('Exit codes:',statuses)
+          if any(statuses.values()): raise SystemExit(1)
+          PY
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cxxabi-r2-packaging-tests-${{ matrix.os }}
+          path: evidence
+          retention-days: 7
+          if-no-files-found: warn
