@@ -52,7 +52,9 @@ jobs:
           chmod 700 "$RUNNER_TEMP/swift-release-keys"
           curl --fail --location --retry 2 "$url" -o "$RUNNER_TEMP/$archive"
           curl --fail --location --retry 2 "$url.sig" -o "$RUNNER_TEMP/$archive.sig"
-          curl --fail --location --retry 2 https://swift.org/keys/all-keys.asc -o "$RUNNER_TEMP/swift-release-keys.asc"
+          curl --fail --location --retry 2 'https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x52BB7E3DE28A71BE22EC05FFEF80A866B47A981F' -o "$RUNNER_TEMP/swift-release-keys.asc"
+          gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --show-keys --with-colons "$RUNNER_TEMP/swift-release-keys.asc" | tee evidence/swift-key.txt
+          grep -Fxq 'fpr:::::::::52BB7E3DE28A71BE22EC05FFEF80A866B47A981F:' evidence/swift-key.txt
           gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --import "$RUNNER_TEMP/swift-release-keys.asc"
           gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --status-fd=1 --verify "$RUNNER_TEMP/$archive.sig" "$RUNNER_TEMP/$archive" 2>&1 | tee evidence/swift-signature.txt
           sha256sum "$RUNNER_TEMP/$archive" | tee evidence/swift-archive-sha256.txt
