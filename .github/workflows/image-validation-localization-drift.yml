@@ -1,0 +1,44 @@
+name: Image validation upstream localization diagnostic
+on:
+  push:
+    branches: [qa/image-validation-localization-drift]
+permissions:
+  contents: read
+jobs:
+  compare-generated-drift:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 1e445af69a61c08f4a74e2eeefa5dadbc34afbb0
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 8fcb2681720bb20369660a690034cdbec5dea090
+          path: candidate
+          persist-credentials: false
+      - name: Reproduce and compare full generated changes
+        run: |
+          set -euo pipefail
+          mkdir evidence
+          test "$(git -C baseline rev-parse HEAD)" = 1e445af69a61c08f4a74e2eeefa5dadbc34afbb0
+          test "$(git -C candidate rev-parse HEAD)" = 8fcb2681720bb20369660a690034cdbec5dea090
+          for arm in baseline candidate; do
+            test -z "$(git -C "$arm" status --porcelain)"
+            (cd "$arm" && python3 -B tools/l10n gen) 2>&1 | tee "evidence/$arm-l10n.log"
+            git -C "$arm" diff --ignore-submodules=all --binary --no-ext-diff > "evidence/$arm-generated.patch"
+            git -C "$arm" status --porcelain | tee "evidence/$arm-status.txt"
+          done
+          test -s evidence/baseline-generated.patch
+          cmp evidence/baseline-generated.patch evidence/candidate-generated.patch
+          cmp evidence/baseline-status.txt evidence/candidate-status.txt
+          sha256sum evidence/*-generated.patch
+          cat evidence/baseline-generated.patch
+          echo "Existing generated-file drift reproduced identically; original clean-tree gate remains failed."
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: localization-drift-evidence
+          path: evidence/
