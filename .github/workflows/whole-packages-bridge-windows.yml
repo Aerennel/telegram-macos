@@ -1,0 +1,129 @@
+name: Diagnose whole-package Rust bridge on native Windows
+on:
+  push:
+    branches: [qa/whole-packages-bridge-windows]
+permissions:
+  contents: read
+env:
+  BASE: 283cd92120f855dc644f01e9c50560f6e6a26fda
+jobs:
+  native:
+    runs-on: windows-2022
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: source
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Install pinned Swift on Windows
+        uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+      - name: Verify genuine stock inputs
+        working-directory: source
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          test "$(git rev-parse HEAD^)" = "$BASE"
+          git checkout --detach "$BASE"
+          test "$(git hash-object tools/test-linux-packages)" = a8769732d7834c36bc4bb7fefc0dec5577d8b6e9
+          test "$(git hash-object packages/FoundationUtils/Package.swift)" = 9cdc54883f9d100e227df69a1b5fe41332bf100e
+          test "$(git hash-object packages/TelegramRust/Package.swift)" = b0112ebf740a75ebac292e6ef9b54bfc29ac40f1
+          test "$(git hash-object packages/LoomTelegram/Package.swift)" = 90fd6f58beb51b540ef1fd151c42a591655559e6
+          test "$(git hash-object rust/app/build.sh)" = c39d1f7774ae72a07ffab481604d5eff6674b88d
+          git config --global url.https://github.com/.insteadOf git@github.com:
+          git submodule update --init --depth 1 -- packages/Loom
+          test "$(git -C packages/Loom rev-parse HEAD)" = "$(git ls-tree HEAD packages/Loom | awk '{print $3}')"
+          git submodule status packages/Loom | tee evidence/submodules.txt
+          rustup toolchain install 1.96.1 --profile minimal --component rustfmt --component clippy
+          (cd rust/app && rustc --version && cargo --version) | tee evidence/rust.txt
+          swift --version | tee evidence/swift.txt
+          test ! -f rust/app/build/loom_bridge.lib
+      - name: Inspect actual SwiftPM dependency discovery
+        working-directory: source
+        run: |
+          set -euo pipefail
+          unset TELEGRAM_ENGINE LOOM_RUST_LIBRARY LOOM_PORTABLE
+          for pkg in HotKey FoundationUtils LoomTelegram; do
+            set +e
+            swift package --package-path "packages/$pkg" --scratch-path ".build/graph-$pkg" show-dependencies --format json > "evidence/graph-$pkg.json" 2> "evidence/graph-$pkg.stderr"
+            rc=$?
+            set -e
+            echo "$pkg graph exit $rc"
+            echo "$rc" > "evidence/graph-$pkg.exit"
+            cat "evidence/graph-$pkg.stderr"
+          done
+          python -B - <<'PY'
+          import json,pathlib
+          for pkg in ('HotKey','FoundationUtils','LoomTelegram'):
+              p=pathlib.Path('evidence',f'graph-{pkg}.json')
+              try: root=json.loads(p.read_bytes())
+              except Exception as e:
+                  print(pkg,'graph unavailable',str(e));continue
+              print(pkg,'root keys',list(root))
+              todo=[root]; paths=set()
+              while todo:
+                  node=todo.pop()
+                  if 'path' in node: paths.add(node['path'])
+                  todo.extend(node.get('dependencies',[]))
+              print(pkg,'dependency paths',sorted(paths))
+          PY
+      - name: Measure exact stock runner before and after the canonical prerequisite
+        working-directory: source
+        run: |
+          set -euo pipefail
+          unset TELEGRAM_ENGINE LOOM_RUST_LIBRARY LOOM_PORTABLE
+          for arm in stock prepared; do
+            if [ "$arm" = stock ]; then
+              test ! -f rust/app/build/loom_bridge.lib
+            else
+              bash rust/app/build.sh > evidence/bridge-build.log 2>&1 || { cat evidence/bridge-build.log; exit 1; }
+              cat evidence/bridge-build.log
+              test -s rust/app/build/loom_bridge.lib
+              sha256sum rust/app/build/loom_bridge.lib | tee evidence/bridge-sha256.txt
+            fi
+            for pkg in HotKey FoundationUtils LoomTelegram; do
+              if [ "$arm" = stock ]; then test ! -f rust/app/build/loom_bridge.lib; fi
+              rm -rf ".build/windows-packages/$pkg"
+              set +e
+              python -B tools/test-linux-packages "$pkg" > "evidence/$arm-$pkg.log" 2>&1
+              rc=$?
+              set -e
+              echo "$rc" | tee "evidence/$arm-$pkg.exit"
+              tail -n 120 "evidence/$arm-$pkg.log"
+              if [ -d ".build/windows-packages/$pkg" ]; then
+                find ".build/windows-packages/$pkg" -type f \( -name AppUpdatesProbe.exe -o -name loom-screens.exe \) -print | tee "evidence/$arm-$pkg-products.txt"
+              else
+                : > "evidence/$arm-$pkg-products.txt"
+              fi
+            done
+          done
+          python -B - <<'PY'
+          import pathlib,re
+          evidence=pathlib.Path('evidence')
+          def rc(arm,pkg): return int((evidence/f'{arm}-{pkg}.exit').read_text())
+          def output(arm,pkg): return (evidence/f'{arm}-{pkg}.log').read_text(errors='replace')
+          for pkg in ('HotKey','FoundationUtils','LoomTelegram'):
+            print(pkg,'stock',rc('stock',pkg),'prepared',rc('prepared',pkg))
+          assert rc('stock','HotKey')==rc('prepared','HotKey')==0
+          found=[]
+          for pkg in ('FoundationUtils','LoomTelegram'):
+            if rc('stock',pkg)!=0 and re.search(r'(cannot find -lloom_bridge|library not found for -lloom_bridge|unable to find library -lloom_bridge|undefined reference.*loom_|loom_bridge[.]lib.*(?:missing|no such file|cannot open)|could not open.*loom_bridge[.]lib|unresolved external symbol.*(?:loom_|telegram_)|LNK1104.*loom_bridge|LNK2019.*(?:loom_|telegram_))',output('stock',pkg)):
+              if rc('prepared',pkg)==0 and (evidence/f'prepared-{pkg}-products.txt').read_text().strip() and '1 of 1 packages build whole' in output('prepared',pkg):
+                found.append(pkg)
+          print('VERIFIED prerequisite effect only for',found)
+          assert found, 'No clean prerequisite-only reproduction yet'
+          PY
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: whole-packages-windows-diagnostic
+          path: source/evidence/
+          retention-days: 7
+          if-no-files-found: warn
