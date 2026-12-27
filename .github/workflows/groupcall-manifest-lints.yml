@@ -1,0 +1,100 @@
+name: GroupCallScreenUI manifest lints
+on:
+  push:
+    branches: [qa/groupcall-manifest-lints]
+permissions:
+  contents: read
+env:
+  BASE: f41eb37d1d77f2d9c7016f0f6282e57956a1f610
+jobs:
+  lints:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/telegram-macos
+          ref: ${{ env.BASE }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/telegram-macos
+          ref: ${{ env.BASE }}
+          fetch-depth: 4
+          path: candidate
+          persist-credentials: false
+      - name: Prepare exact local reviewed candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C base rev-parse HEAD)" = "$BASE"
+          test "$(git -C candidate rev-parse HEAD)" = "$BASE"
+          test "$(git -C candidate hash-object packages/GroupCallScreenUI/Package.swift)" = a04136fe00738525902ca4ce28ba02507b102e4a
+          python3 -B - <<'PY'
+          import pathlib
+          pathlib.Path('candidate/packages/GroupCallScreenUI/Package.swift').write_bytes("// swift-tools-version:5.9\n\nimport PackageDescription\nimport Foundation\n\n#if os(macOS)\nlet portableOnly = Context.environment[\"LOOM_PORTABLE\"] == \"1\"\n#else\nlet portableOnly = true\n#endif\n\nlet deps: [(String, String)] = [\n    (\"AppAnalytics\", \"../AppAnalytics\"),\n    (\"SharedCore\", \"../SharedCore\"),\n    (\"HotKey\", \"../HotKey\"),\n    (\"TelegramTheme\", \"../TelegramTheme\"),\n    (\"TelegramContext\", \"../TelegramContext\"),\n    (\"InlineStickerLayer\", \"../InlineStickerLayer\"),\n    (\"TelegramUtils\", \"../TelegramUtils\"),\n    (\"LottiePlayer\", \"../LottiePlayer\"),\n    (\"TelegramMediaImages\", \"../TelegramMediaImages\"),\n    (\"TelegramMedia\", \"../TelegramMedia\"),\n    (\"TelegramCallsCore\", \"../TelegramCallsCore\"),\n    (\"CallVideoLayer\", \"../CallVideoLayer\"),\n    (\"OnDeviceSpeech\", \"../OnDeviceSpeech\"),\n    (\"HiddenChats\", \"../HiddenChats\"),\n    (\"InputDataUI\", \"../InputDataUI\"),\n    (\"FeatureNavigation\", \"../FeatureNavigation\"),\n]\n\nlet package = Package(\n    name: \"GroupCallScreenUI\",\n    platforms: [.macOS(.v10_13)],\n    products: [\n        .library(name: \"GroupCallScreenUI\", targets: [\"GroupCallScreenUI\"]),\n    ],\n    dependencies: [\n        .package(path: \"../ChatModeTypes\"),\n        .package(name: \"Loom\", path: \"../Loom\"),\n        .package(name: \"LoomTelegram\", path: \"../LoomTelegram\"), .package(name: \"LoomTelegramAPI\", path: \"../LoomTelegramAPI\"), .package(name: \"InputView\", path: \"../InputView\"), .package(name: \"PlatformServices\", path: \"../PlatformServices\"), .package(name: \"LoomAppKit\", path: \"../LoomAppKit\"), .package(name: \"TelegramCoreBackend\", path: \"../TelegramCoreBackend\"),\n        .package(name: \"TgVoipWebrtc\", path: \"../../submodules/tgcalls\"),\n    ] + deps.map { .package(name: $0.0, path: $0.1) },\n    targets: [\n        .target(\n            name: \"GroupCallScreenUI\",\n            dependencies: [\n                .product(name: \"ChatPermissions\", package: \"ChatModeTypes\"),\n                .product(name: \"ChatModeTypes\", package: \"ChatModeTypes\"), .product(name: \"TelegramEngineBackend\", package: \"TelegramCoreBackend\"),\n                .product(name: \"LoomCore\", package: \"Loom\"),\n                .product(name: \"LoomTelegram\", package: \"LoomTelegram\"), .product(name: \"LoomTelegramAPI\", package: \"LoomTelegramAPI\"),\n                .product(name: \"LoomUI\", package: \"Loom\"), .product(name: \"InputView\", package: \"InputView\"), .product(name: \"PlatformServices\", package: \"PlatformServices\"),\n                .product(name: \"TgVoipWebrtc\", package: \"TgVoipWebrtc\", condition: .when(platforms: [.macOS])),\n            ] + deps.map { .product(name: $0.0, package: $0.0, condition: nil) },\n            path: \"Sources/GroupCallScreenUI\",\n            exclude: [\"Loom\"],\n            swiftSettings: [.unsafeFlags([\"-Xcc\", \"-DWEBRTC_MAC=1\"], .when(platforms: [.macOS]))], plugins: [.plugin(name: \"LoomScreensPlugin\", package: \"LoomTelegram\")]),\n        .testTarget(\n            name: \"GroupCallScreenUITests\",\n            dependencies: [\n                \"GroupCallScreenUI\",\n                .product(name: \"FeatureNavigation\", package: \"FeatureNavigation\"),\n                .product(name: \"InputDataUI\", package: \"InputDataUI\"),\n                .product(name: \"OnDeviceSpeech\", package: \"OnDeviceSpeech\"),\n                .product(name: \"SharedCore\", package: \"SharedCore\"),\n                .product(name: \"TelegramContext\", package: \"TelegramContext\"),\n                .product(name: \"TelegramTheme\", package: \"TelegramTheme\"),\n                .product(name: \"TelegramCallsCore\", package: \"TelegramCallsCore\"),\n                .product(name: \"LottiePlayer\", package: \"LottiePlayer\"),\n                .product(name: \"TelegramUtils\", package: \"TelegramUtils\"), .product(name: \"UITestSupport\", package: \"TelegramUtils\"), .product(name: \"ThemeTestSupport\", package: \"TelegramTheme\"),\n                .product(name: \"RepliesPeerIds\", package: \"TelegramUtils\"),\n                .product(name: \"HiddenChats\", package: \"HiddenChats\"),\n                .product(name: \"LoomCore\", package: \"Loom\"),\n                .product(name: \"LoomCompiler\", package: \"Loom\"),\n                .product(name: \"LoomTelegram\", package: \"LoomTelegram\"),\n                .product(name: \"LoomUI\", package: \"Loom\"), .product(name: \"LoomAppKit\", package: \"LoomAppKit\"),\n            ], linkerSettings: [.unsafeFlags([\"-Xlinker\", \"/STACK:8388608\"], .when(platforms: [.windows]))]),\n    ]\n)\n\nif portableOnly {\n    let here = URL(fileURLWithPath: #filePath).deletingLastPathComponent()\n    let engine = Context.environment[\"TELEGRAM_ENGINE\"] ?? \"\"\n    let loom = FileManager.default.fileExists(atPath: here.appendingPathComponent(\"../Loom/Package.swift\").standardized.path)\n    if engine.isEmpty || !loom {\n        package.platforms = nil\n        package.products = []\n        package.dependencies = [.package(name: \"PlatformServices\", path: \"../PlatformServices\")]\n        package.targets = [\n            .target(\n                name: \"GroupCallScreenUI\",\n                dependencies: [\"PlatformServices\"],\n                path: \"Sources/GroupCallScreenUI/Portable\"),\n            .testTarget(\n                name: \"GroupCallScreenUITests\",\n                dependencies: [\"GroupCallScreenUI\", \"PlatformServices\"],\n                path: \"Tests/GroupCallScreenUITests/Portable\"),\n        ]\n    } else {\n        let native = [\"TgVoipWebrtc\", \"LoomAppKit\"]\n        package.dependencies.removeAll { native.contains($0.name ?? \"\") }\n        package.dependencies.append(.package(name: \"TelegramEngine\", path: engine))\n        for target in package.targets {\n            target.dependencies = target.dependencies.filter {\n                if case let .productItem(_, owner, _, _) = $0 { return !native.contains(owner ?? \"\") }\n                return true\n            } + [\"Postbox\", \"SwiftSignalKit\", \"TelegramCore\"].map { .product(name: $0, package: \"TelegramEngine\") }\n        }\n        for target in package.targets where target.name == \"GroupCallScreenUITests\" {\n            target.exclude = [\"GroupVideoCoverageTests.swift\", \"PushToTalk\"]\n        }\n    }\n}\n".encode('utf-8'))
+          PY
+          test "$(git -C candidate hash-object packages/GroupCallScreenUI/Package.swift)" = 0da59919703179c9827bc3f5438c8a6bb5834c09
+          git -C candidate config user.name 'Native QA'
+          git -C candidate config user.email 'qa@users.noreply.github.com'
+          git -C candidate add packages/GroupCallScreenUI/Package.swift
+          git -C candidate commit -m 'Local verification of exact GroupCallScreenUI manifest repair'
+          git -C candidate diff --check "$BASE" HEAD
+          git -C candidate diff --numstat "$BASE" HEAD -- '*.swift'
+          test "$(git -C candidate diff --name-only "$BASE" HEAD)" = packages/GroupCallScreenUI/Package.swift
+      - name: Fetch official lint prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global url.https://github.com/.insteadOf git@github.com:
+          for arm in base candidate; do
+            git -C "$arm" submodule update --init --depth 1 -- packages/Loom tools/agent-harness
+          done
+      - name: Run actual official linters and localization generator on both revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p lint-evidence
+          python3 -B - <<'PY'
+          import hashlib,json,os,pathlib,subprocess
+          evidence=pathlib.Path('lint-evidence')
+          names=['lint-swift-size','lint-deps','lint-libraries','lint-platform','lint-skin-coverage','lint-skin-branches','lint-native-ui','lint-screen-registrations']
+          statuses={}
+          bad=False
+          for name in names:
+              vals=[]
+              for arm in ['base','candidate']:
+                  extra=['--base',os.environ['BASE']] if name=='lint-native-ui' else []
+                  proc=subprocess.run(['python3','-B','tools/'+name,'--ci',*extra],cwd=arm,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+                  (evidence/(arm+'-'+name+'.log')).write_bytes(proc.stdout)
+                  vals.append(proc.returncode)
+                  print(name,arm,'exit',proc.returncode)
+                  if proc.returncode:
+                      print(proc.stdout.decode(errors='replace'))
+                      bad=True
+              statuses[name]=vals
+          counts=[]
+          patches=[]
+          for arm in ['base','candidate']:
+              counts.append(json.loads(subprocess.check_output(['python3','-B','tools/lint-swift-size','--json'],cwd=arm)))
+              proc=subprocess.run(['python3','-B','tools/l10n','gen'],cwd=arm,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+              (evidence/(arm+'-l10n.log')).write_bytes(proc.stdout)
+              patch=subprocess.check_output(['git','diff','--binary','--ignore-submodules=all'],cwd=arm)
+              (evidence/(arm+'-l10n.patch')).write_bytes(patch)
+              patches.append(patch)
+              print(arm,'l10n exit',proc.returncode,'patch bytes',len(patch),'SHA256',hashlib.sha256(patch).hexdigest())
+              if proc.returncode or patch: bad=True
+          print('Total Swift:',counts[0]['total'],counts[1]['total'])
+          assert counts[0]==counts[1], 'Manifest-only change unexpectedly altered Swift counts'
+          assert patches[0]==patches[1], 'Generated output differs between app-identical sources'
+          (evidence/'statuses.json').write_text(json.dumps(statuses,indent=2))
+          if bad: raise SystemExit(1)
+          PY
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: groupcall-lint-evidence
+          path: lint-evidence/
+          if-no-files-found: warn
+          retention-days: 7
