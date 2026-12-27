@@ -1,0 +1,99 @@
+name: Native split include cache A/B
+on:
+  push:
+    branches: [qa/lint-linux-split-native]
+permissions:
+  contents: read
+env:
+  BASE: c5e4ae46e058fab3ba7c20d47f274263d4bab528
+  CANDIDATE: c0690f911d0e4b639c04c70daeece5b9ee29624b
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: source
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Install pinned Swift from signed official release
+        working-directory: source
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          archive=swift-6.4.4-RELEASE-ubuntu24.04.tar.gz
+          url="https://download.swift.org/swift-6.4.4-release/ubuntu2404/swift-6.4.4-RELEASE/$archive"
+          install_dir="$RUNNER_TEMP/swift-6.4.4"
+          mkdir -p "$install_dir" "$RUNNER_TEMP/swift-release-keys"
+          chmod 700 "$RUNNER_TEMP/swift-release-keys"
+          curl --fail --location --retry 2 "$url" -o "$RUNNER_TEMP/$archive"
+          curl --fail --location --retry 2 "$url.sig" -o "$RUNNER_TEMP/$archive.sig"
+          curl --fail --location --retry 2 'https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x52BB7E3DE28A71BE22EC05FFEF80A866B47A981F' -o "$RUNNER_TEMP/swift-release-keys.asc"
+          gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --show-keys --with-colons "$RUNNER_TEMP/swift-release-keys.asc" | tee evidence/swift-key.txt
+          grep -Fxq 'fpr:::::::::52BB7E3DE28A71BE22EC05FFEF80A866B47A981F:' evidence/swift-key.txt
+          gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --import "$RUNNER_TEMP/swift-release-keys.asc"
+          gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --status-fd=1 --verify "$RUNNER_TEMP/$archive.sig" "$RUNNER_TEMP/$archive" 2>&1 | tee evidence/swift-signature.txt
+          sha256sum "$RUNNER_TEMP/$archive" | tee evidence/swift-archive-sha256.txt
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$install_dir"
+          mapfile -t binaries < <(find "$install_dir" -path '*/usr/bin/swift' -print)
+          test "${#binaries[@]}" -eq 1
+          bin_dir="$(dirname "${binaries[0]}")"
+          test -x "$bin_dir/swift"
+          "$bin_dir/swift" --version | tee evidence/installed-swift.txt
+          grep -q 'Swift version 6.4.4' evidence/installed-swift.txt
+          echo "$bin_dir" >> "$GITHUB_PATH"
+          echo "PINNED_SWIFT_BIN=$bin_dir" >> "$GITHUB_ENV"
+          rm "$RUNNER_TEMP/$archive" "$RUNNER_TEMP/$archive.sig"
+      - name: Exact candidate, real FFmpeg headers and Swift compiler
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$CANDIDATE"
+          test "$(git rev-parse HEAD^^)" = "$BASE"
+          git diff --check "$BASE" "$CANDIDATE"
+          mkdir -p evidence
+          cp .github/qa/native_cache_probe.py "$RUNNER_TEMP/native_cache_probe.py"
+          test "$(git hash-object "$RUNNER_TEMP/native_cache_probe.py")" = 1d5575607c0615cd2ee62f29085abf73d0c3516a
+          sha256sum "$RUNNER_TEMP/native_cache_probe.py" | tee evidence/probe-sha256.txt
+          swift --version | tee evidence/swift.txt
+          "$PINNED_SWIFT_BIN/clang" --version | tee evidence/clang.txt
+          curl --fail --location --retry 2 https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz -o "$RUNNER_TEMP/ffmpeg.tar.xz"
+          echo "8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac  $RUNNER_TEMP/ffmpeg.tar.xz" | sha256sum -c
+          tar -xf "$RUNNER_TEMP/ffmpeg.tar.xz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/ffmpeg-8.1.4"
+          ./configure --disable-x86asm --disable-all --disable-autodetect --enable-avformat --enable-avcodec --enable-swresample --disable-doc --prefix="$RUNNER_TEMP/ffmpeg"
+          make -s -j4 install-headers
+          count="$(find "$RUNNER_TEMP/ffmpeg/include" -type f | wc -l)"
+          echo "FFmpeg installed headers: $count"
+          test "$count" = 133
+      - name: Native test suite and actual warm/cold CCallParts A/B
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          for arm in base fixed; do
+            if [ "$arm" = base ]; then
+              rev="$BASE"; runner=3369108db263f3173a4f62ba4049c73b5f9f1a48; tests=11f6dcae074887fa2b24ccb3067c7cde950a659a; count=38
+            else
+              rev="$CANDIDATE"; runner=fc2bae0ca89b7298fa836b4a3d3590f1e826aa6e; tests=b6d9dbd62314670484130e9a13e60a93a855a0f3; count=39
+            fi
+            git checkout --detach "$rev"
+            test "$(git hash-object tools/lint-linux)" = "$runner"
+            test "$(git hash-object tools/tests/test_lint_linux.py)" = "$tests"
+            (cd tools/tests && python3 -B -m unittest -v test_lint_linux) > "evidence/$arm-python.log" 2>&1 || { cat "evidence/$arm-python.log"; exit 1; }
+            cat "evidence/$arm-python.log"
+            grep -F "Ran $count tests" "evidence/$arm-python.log"
+            grep -Fxq 'OK' "evidence/$arm-python.log"
+            python3 -B "$RUNNER_TEMP/native_cache_probe.py" --source "$PWD" --checker "$PWD/tools/lint-linux" --includes "$RUNNER_TEMP/ffmpeg/include" --arm "$arm" --out "$RUNNER_TEMP/qa-$arm" | tee "evidence/$arm-native.log"
+            mkdir -p "evidence/$arm"
+            cp "$RUNNER_TEMP/qa-$arm/"*.{stdout,stderr} "$RUNNER_TEMP/qa-$arm/trace.json" "evidence/$arm/"
+          done
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lint-linux-split-native-evidence
+          path: source/evidence/
+          retention-days: 7
+          if-no-files-found: warn
