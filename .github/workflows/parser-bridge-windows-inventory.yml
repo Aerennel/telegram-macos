@@ -1,0 +1,112 @@
+name: Native Windows parser dependency inventory
+on:
+  push:
+    branches: [qa/parser-bridge-windows-inventory]
+permissions:
+  contents: read
+env:
+  OLD: 1e68f20f9449d0824d82f4e2d3e9400325ffdc14
+  LATEST: 1a6f451af52674dd086e8ad7a5ebc6ea1c0db686
+jobs:
+  compare:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          sparse-checkout: .github/qa
+          path: harness
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.OLD }}
+          path: old
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/telegram-macos
+          ref: ${{ env.LATEST }}
+          path: latest
+          persist-credentials: false
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+      - name: Fetch exact manifest dependencies on both sources
+        run: |
+          set -euo pipefail
+          mkdir evidence
+          swift --version | tee evidence/swift.txt
+          grep -q 'Swift version 6.4.4' evidence/swift.txt
+          git config --global url.https://github.com/.insteadOf git@github.com:
+          for arm in old latest; do
+            (
+              cd "$arm"
+              git rev-parse HEAD | tee "../evidence/$arm-rev.txt"
+              mapfile -t modules < <(python -B tools/test-linux-parsers --submodules | tr -d '\r')
+              git submodule update --init --depth 1 -- "${modules[@]}"
+              git submodule status | tee "../evidence/$arm-submodules.txt"
+            )
+          done
+      - name: Actual focused group-call dump and independent graph audit
+        run: |
+          set -euo pipefail
+          python -B - <<'PY'
+          import os,pathlib,subprocess,sys,json
+          root=pathlib.Path.cwd()
+          evidence=root/'evidence'
+          original=(root/'harness/.github/qa/parser-bridge-audit.py').read_text(encoding='utf-8')
+          # Avoid concurrent manifest compiler invocations on this diagnostic runner.
+          script=original.replace('max_workers=5','max_workers=1')
+          assert script!=original
+          path=evidence/'audit-sequential.py'
+          path.write_text(script,encoding='utf-8')
+          for arm in ['old','latest']:
+              repo=root/arm
+              cache=evidence/(arm+'-cache');cache.mkdir()
+              dump=subprocess.run(['swift','package','--manifest-cache','none','--package-path',str(repo/'packages/GroupCallScreenUI'),'--scratch-path',str(cache/'focused-scratch'),'dump-package'],cwd=repo,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=os.environ)
+              (evidence/(arm+'-group-stdout.json')).write_bytes(dump.stdout)
+              (evidence/(arm+'-group-stderr.txt')).write_bytes(dump.stderr)
+              print(arm,'focused GroupCall dump exit',dump.returncode,flush=True)
+              print(dump.stderr.decode(errors='replace'),flush=True)
+              if dump.returncode==0:
+                  m=json.loads(dump.stdout)
+                  assert any(t['name']=='GroupCallScreenUITests' for t in m['targets'])
+                  (cache/'packages_GroupCallScreenUI.json').write_bytes(dump.stdout)
+              result=subprocess.run([sys.executable,'-B',str(path),'--root',str(repo),'--dump-cache',str(cache),'--output',str(evidence/(arm+'-manifest-audit.json'))],cwd=repo,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+              (evidence/(arm+'-manifest-audit.log')).write_bytes(result.stdout)
+              print(result.stdout.decode(errors='replace'),flush=True)
+              assert result.returncode==0,(arm,result.returncode)
+          PY
+      - name: Compare verified native graphs with V3 metadata
+        run: |
+          set -euo pipefail
+          python -B - <<'PY'
+          import json, pathlib, importlib.machinery
+          root=pathlib.Path.cwd()
+          runner=importlib.machinery.SourceFileLoader('parser_v3',str(root/'old/tools/test-linux-parsers')).load_module()
+          flags={e['suite']:bool(e.get('rust_bridge')) for e in runner.SUITES if e.get('platform','windows')=='windows'}
+          for arm in ['old','latest']:
+              result=json.loads((root/'evidence'/(arm+'-manifest-audit.json')).read_text())
+              print(arm,'new suite names',sorted(set(r['suite'] for r in result)-set(flags)))
+              print(arm,'UNKNOWN',[(r['suite'],r['errors']) for r in result if r['links'] is None])
+              print(arm,'MISMATCH',[(r['suite'],flags.get(r['suite']),r['links']) for r in result if r['links'] is not None and flags.get(r['suite'])!=r['links']])
+              assert all(r['links'] is None or flags.get(r['suite'])==r['links'] for r in result),'Bridge metadata disagreement'
+              assert all(r['links'] is not None or r['suite']=='ImageDecodeProcessTests' for r in result),'Other native graph remained unresolved'
+          PY
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-windows-manifest-inventory
+          path: |
+            evidence/*-manifest-audit.*
+            evidence/*-group-*
+            evidence/*-rev.txt
+            evidence/*-submodules.txt
+            evidence/swift.txt
+          if-no-files-found: warn
+          retention-days: 7
