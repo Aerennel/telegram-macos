@@ -1,0 +1,190 @@
+name: Check Linux oldest-system C++ ABI
+on:
+  push:
+    branches: [qa/cxxabi-floor-ab]
+permissions:
+  contents: read
+env:
+  BASE: 39f34ec10ebc4dc817574980485ff135e59b8149
+  CANDIDATE: 7a20c8cb2b1e8dee21753d0aed820073effbddea
+jobs:
+  abi:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Check revisions, real prerequisites and compiler/loader fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$CANDIDATE"
+          test "$(git rev-parse HEAD^^)" = "$BASE"
+          git diff --stat "$BASE" "$CANDIDATE"
+          git diff --check "$BASE" "$CANDIDATE"
+          if ! command -v swift >/dev/null; then
+            for b in /usr/share/swift/usr/bin /usr/local/swift/usr/bin /opt/swift/usr/bin; do
+              if [ -x "$b/swift" ]; then export PATH="$b:$PATH"; break; fi
+            done
+          fi
+          mkdir -p evidence
+          libstdcpp="$(g++ -print-file-name=libstdc++.so.6)"
+          test -f "$libstdcpp"
+          readelf -W --version-info "$libstdcpp" > evidence/builder-cxx-version-info.txt
+          if ! grep -Eq 'Name: CXXABI_1\.3\.15$' evidence/builder-cxx-version-info.txt; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --only-upgrade libstdc++6
+            libstdcpp="$(g++ -print-file-name=libstdc++.so.6)"
+            readelf -W --version-info "$libstdcpp" > evidence/builder-cxx-version-info.txt
+          fi
+          grep -E 'Name: CXXABI_1\.3\.15$' evidence/builder-cxx-version-info.txt
+          (dpkg-query -W libstdc++6 libc6 && swift --version && cargo --version && python3 --version && docker --version) | tee evidence/tools.log
+          grep -i 'Swift version' evidence/tools.log
+          git worktree add --detach "$RUNNER_TEMP/abi-base" "$BASE"
+          git worktree add --detach "$RUNNER_TEMP/abi-candidate" "$CANDIDATE"
+          python3 -B .github/qa/oldest_cxxabi.py "$RUNNER_TEMP/abi-base" "$RUNNER_TEMP/abi-candidate" evidence
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cxxabi-native-cli-and-old-loaders
+          path: evidence
+          retention-days: 7
+          if-no-files-found: warn
+  packaging-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - if: runner.os == 'Windows'
+        shell: bash
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Run every packaging test on both exact revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$CANDIDATE"
+          test "$(git rev-parse HEAD^^)" = "$BASE"
+          mkdir -p evidence
+          python -B -X utf8 - <<'PY'
+          import json, os, pathlib, subprocess, sys
+          e=pathlib.Path('evidence').resolve()
+          statuses={}
+          ids={}
+          for arm,rev in [('base',os.environ['BASE']),('candidate',os.environ['CANDIDATE'])]:
+              subprocess.run(['git','checkout','--detach',rev],check=True)
+              assert subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()==rev
+              program="""import json,pathlib,sys,unittest
+          def cases(s):
+              for t in s:
+                  if isinstance(t,unittest.TestSuite): yield from cases(t)
+                  else: yield t.id()
+          s=unittest.defaultTestLoader.discover('tools/package-app',pattern='test_*.py')
+          ids=sorted(cases(s))
+          assert len(ids)==len(set(ids)) and len(ids)>100,ids
+          r=unittest.TextTestRunner(verbosity=2).run(s)
+          pathlib.Path(sys.argv[1]).write_text(json.dumps({'ids':ids,'run':r.testsRun,'skipped':[(t.id(),why) for t,why in r.skipped],'failed':[t.id() for t,_ in r.failures+r.errors]},indent=2))
+          sys.exit(not r.wasSuccessful())
+          """
+              p=subprocess.run([sys.executable,'-B','-X','utf8','-c',program,str(e/(arm+'.json'))],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+              (e/(arm+'.log')).write_bytes(p.stdout)
+              sys.stdout.buffer.write(p.stdout); sys.stdout.flush()
+              statuses[arm]=p.returncode
+              if (e/(arm+'.json')).exists(): ids[arm]=json.loads((e/(arm+'.json')).read_text())['ids']
+          if len(ids)==2:
+              old=set(ids['base']); new=set(ids['candidate'])
+              print('Removed IDs:',sorted(old-new),'Added IDs:',sorted(new-old))
+              assert not old-new
+          print('Exit codes:',statuses)
+          if any(statuses.values()): raise SystemExit(1)
+          PY
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cxxabi-packaging-tests-${{ matrix.os }}
+          path: evidence
+          retention-days: 7
+          if-no-files-found: warn
+  lints:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.BASE }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 4
+          path: candidate
+          persist-credentials: false
+      - name: Fetch lint prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C base rev-parse HEAD)" = "$BASE"
+          test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE"
+          git config --global url.https://github.com/.insteadOf git@github.com:
+          for arm in base candidate; do
+            git -C "$arm" submodule update --init --depth 1 -- packages/Loom tools/agent-harness
+          done
+      - name: Actual official lints and localization A/B
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p lint-evidence
+          python3 -B - <<'PY'
+          import hashlib,json,os,pathlib,subprocess
+          evidence=pathlib.Path('lint-evidence')
+          names=['lint-swift-size','lint-deps','lint-libraries','lint-platform','lint-skin-coverage','lint-skin-branches','lint-native-ui','lint-screen-registrations']
+          statuses={}
+          bad=False
+          counts=[]
+          patches=[]
+          for arm in ['base','candidate']:
+            counts.append(json.loads(subprocess.check_output(['python3','-B','tools/lint-swift-size','--json'],cwd=arm)))
+            (evidence/(arm+'-size-counts.json')).write_text(json.dumps(counts[-1],indent=2))
+          print('Swift total',counts[0]['total'],counts[1]['total'])
+          assert counts[0]['total']==counts[1]['total']
+          assert counts[0]['units']==counts[1]['units']
+          for name in names:
+            vals=[]
+            for arm in ['base','candidate']:
+              extra=['--base',os.environ['BASE']] if name=='lint-native-ui' else []
+              proc=subprocess.run(['python3','-B','tools/'+name,'--ci',*extra],cwd=arm,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+              (evidence/(arm+'-'+name+'.log')).write_bytes(proc.stdout)
+              vals.append(proc.returncode)
+              print(name,arm,'exit',proc.returncode)
+              if proc.returncode:
+                print(proc.stdout.decode(errors='replace'))
+                bad=True
+            statuses[name]=vals
+          for arm in ['base','candidate']:
+            proc=subprocess.run(['python3','-B','tools/l10n','gen'],cwd=arm,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+            (evidence/(arm+'-l10n.log')).write_bytes(proc.stdout)
+            patch=subprocess.check_output(['git','diff','--binary','--ignore-submodules=all'],cwd=arm)
+            (evidence/(arm+'-l10n.patch')).write_bytes(patch)
+            patches.append(patch)
+            print(arm,'l10n exit',proc.returncode,'patch bytes',len(patch),'SHA256',hashlib.sha256(patch).hexdigest())
+            if proc.returncode or patch: bad=True
+          assert patches[0]==patches[1]
+          (evidence/'statuses.json').write_text(json.dumps(statuses,indent=2))
+          if bad: raise SystemExit(1)
+          PY
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cxxabi-lint-evidence
+          path: lint-evidence/
+          if-no-files-found: warn
+          retention-days: 7
