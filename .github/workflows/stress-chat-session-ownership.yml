@@ -1,0 +1,178 @@
+name: Stress chat session ownership native A-B (fork only)
+on:
+  push:
+    branches: [qa/stress-chat-session-ownership]
+permissions:
+  contents: read
+env:
+  BASE: fe6ffa648fc4c6c143f9b92da7659f16a729c3c7
+  CANDIDATE: 6354484e5714196105cf8f5d292b7b239ce98fd6
+  PYTHONUTF8: '1'
+jobs:
+  tool-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - if: runner.os == 'Windows'
+        shell: bash
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: harness
+          persist-credentials: false
+          sparse-checkout: .github/qa/stress_chat_ownership.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.BASE }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.CANDIDATE }}
+          path: candidate
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        name: Check native media and compiler prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends ffmpeg gcc libc6-dev
+          command -v ffmpeg ffprobe gcc
+          python --version
+      - if: runner.os == 'Windows'
+        name: Check native media and compiler prerequisites
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-Command powershell.exe,clang.exe
+          if (-not (Get-Command ffmpeg.exe -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --yes --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          Get-Command ffmpeg.exe,ffprobe.exe
+          $cc = (Get-Command clang.exe).Source
+          "STRESS_QA_CC=$cc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          python --version
+      - name: Verify exact sources and run every test and independent CLI A-B
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C base rev-parse HEAD)" = "$BASE"
+          test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git -C base hash-object tools/stress-chat/launcher.py)" = 07c106728a0c06aec7b803a04f9f0152ddd60804
+          test "$(git -C candidate hash-object tools/stress-chat/launcher.py)" = dbc8edcef5b1aa8c88471eea6d41607eeedc3ae2
+          test "$(git -C candidate hash-object tools/stress-chat/test_launcher.py)" = aae050bec75a674f3e9f6f6f4825385176b812bf
+          test "$(git -C harness hash-object .github/qa/stress_chat_ownership.py)" = 3a4b91941207712dc7f9e7e90ef658cee971d24d
+          mkdir -p evidence
+          python -B -X utf8 - <<'PY'
+          import json,os,pathlib,re,subprocess,sys
+          root=pathlib.Path('.').resolve()
+          evidence=root/'evidence'
+          statuses={}
+          ids={}
+          for arm,expected,count in [('base','stock',41),('candidate','fixed',43)]:
+              repo=root/arm
+              result=subprocess.run([sys.executable,'-B','-m','unittest','discover','-s',str(repo/'tools/stress-chat'),'-p','test_*.py','-v'],cwd=repo,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+              (evidence/(arm+'-tests.log')).write_bytes(result.stdout)
+              sys.stdout.buffer.write(result.stdout); sys.stdout.flush()
+              t=result.stdout.decode(errors='replace')
+              tests=re.findall(r'^test_\w+ \([^\r\n]+?\) \.\.\. ',t,re.M)
+              ids[arm]=tests
+              statuses[arm+'-test']=result.returncode or int('Ran '+str(count)+' tests' not in t)
+              result=subprocess.run([sys.executable,'-B',str(root/'harness/.github/qa/stress_chat_ownership.py'),'--repo',str(repo),'--expect',expected,'--out',str(evidence/(arm+'-qa.json')),'--timeout-case'],cwd=repo,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+              (evidence/(arm+'-qa.log')).write_bytes(result.stdout)
+              sys.stdout.buffer.write(result.stdout);sys.stdout.flush()
+              statuses[arm+'-qa']=result.returncode
+          assert not set(ids['base'])-set(ids['candidate'])
+          (evidence/'statuses.json').write_text(json.dumps(statuses,indent=2))
+          print(statuses)
+          if any(statuses.values()): raise SystemExit(1)
+          PY
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: stress-chat-tool-ab-${{ matrix.os }}
+          path: evidence
+          retention-days: 7
+          if-no-files-found: warn
+  lints:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.BASE }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 4
+          path: candidate
+          persist-credentials: false
+      - name: Fetch lint prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C base rev-parse HEAD)" = "$BASE"
+          test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE"
+          git config --global url.https://github.com/.insteadOf git@github.com:
+          for arm in base candidate; do
+            git -C "$arm" submodule update --init --depth 1 -- packages/Loom tools/agent-harness
+          done
+      - name: Actual official lints and localization A/B
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p lint-evidence
+          python3 -B - <<'PY'
+          import hashlib,json,os,pathlib,subprocess
+          evidence=pathlib.Path('lint-evidence')
+          names=['lint-swift-size','lint-deps','lint-libraries','lint-platform','lint-skin-coverage','lint-skin-branches','lint-native-ui','lint-screen-registrations']
+          statuses={}
+          bad=False
+          counts=[]
+          patches=[]
+          for arm in ['base','candidate']:
+            counts.append(json.loads(subprocess.check_output(['python3','-B','tools/lint-swift-size','--json'],cwd=arm)))
+            (evidence/(arm+'-size-counts.json')).write_text(json.dumps(counts[-1],indent=2))
+          print('Swift total',counts[0]['total'],counts[1]['total'])
+          assert counts[0]['total']==counts[1]['total']
+          assert counts[0]['units']==counts[1]['units']
+          for name in names:
+            vals=[]
+            for arm in ['base','candidate']:
+              extra=['--base',os.environ['BASE']] if name=='lint-native-ui' else []
+              proc=subprocess.run(['python3','-B','tools/'+name,'--ci',*extra],cwd=arm,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+              (evidence/(arm+'-'+name+'.log')).write_bytes(proc.stdout)
+              vals.append(proc.returncode)
+              print(name,arm,'exit',proc.returncode)
+              if proc.returncode:
+                print(proc.stdout.decode(errors='replace'))
+                bad=True
+            statuses[name]=vals
+          for arm in ['base','candidate']:
+            proc=subprocess.run(['python3','-B','tools/l10n','gen'],cwd=arm,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+            (evidence/(arm+'-l10n.log')).write_bytes(proc.stdout)
+            patch=subprocess.check_output(['git','diff','--binary','--ignore-submodules=all'],cwd=arm)
+            (evidence/(arm+'-l10n.patch')).write_bytes(patch)
+            patches.append(patch)
+            print(arm,'l10n exit',proc.returncode,'patch bytes',len(patch),'SHA256',hashlib.sha256(patch).hexdigest())
+            if proc.returncode or patch: bad=True
+          assert patches[0]==patches[1]
+          (evidence/'statuses.json').write_text(json.dumps(statuses,indent=2))
+          if bad: raise SystemExit(1)
+          PY
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: stress-chat-lint-evidence
+          path: lint-evidence/
+          if-no-files-found: warn
+          retention-days: 7
