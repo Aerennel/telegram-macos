@@ -125,6 +125,21 @@ jobs:
           # The official engine README explicitly permits deleting the unpacked Lean cache after staging.
           if [ -d "$RUNNER_TEMP/telegram-engine/cache/lean-4.36.0" ]; then rm -rf "$RUNNER_TEMP/telegram-engine/cache/lean-4.36.0"; fi
           df -h | tee ../evidence/disk-after-stage.txt
+      - name: Build the required official LoomDesktop mock driver host
+        working-directory: telegram/packages/Loom/Devkit/desktop
+        run: |
+          set -euo pipefail
+          export CC=clang-18 CXX=clang++-18 CARGO_BUILD_JOBS=3 LOOM_SWIFT_FLAGS="--jobs 3"
+          # The documented generic x86_64 package is enough for the mock driver.
+          # Capture remains enabled; do not omit any driver checks.
+          LOOM_HOST_AVX2=0 ./package.sh 2>&1 | tee ../../../../../evidence/loom-desktop-build.log
+          desktop="$(realpath dist/LoomDesktop/LoomDesktop)"
+          test -x "$desktop"
+          ldd "$desktop" | tee ../../../../../evidence/loom-desktop-libraries.txt
+          ! grep -q 'not found' ../../../../../evidence/loom-desktop-libraries.txt
+          sha256sum "$desktop" | tee ../../../../../evidence/loom-desktop-sha256.txt
+          echo "LOOM_DESKTOP=$desktop" >> "$GITHUB_ENV"
+          df -h | tee ../../../../../evidence/disk-after-loom-desktop.txt
       - name: Run official chat document driver
         working-directory: telegram
         run: |
