@@ -8,6 +8,7 @@ import os
 import platform
 import plistlib
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -70,10 +71,24 @@ END
 LAUNCHER = """#!/bin/sh
 here=$(dirname "$(readlink -f "$0")")
 [ -x "$here/add-to-menu" ] && "$here/add-to-menu" --moved >/dev/null 2>&1
-for folder in /lib /usr/lib /lib64 /usr/lib64 /lib/*-linux-gnu /usr/lib/*-linux-gnu; do
-    [ -e "$folder/libasound.so.2" ] && exec "$here/@PROGRAM@" "$@"
-done
-LD_LIBRARY_PATH="$here/lib/sound" exec "$here/@PROGRAM@" "$@"
+loader=@LOADER@
+consumer="$here"/@CONSUMER@
+missing_sound() {
+    "$loader" --verify "$consumer" >/dev/null 2>&1
+    case $? in 0|2) ;; *) return 1 ;; esac
+    LC_ALL=C LD_TRACE_LOADED_OBJECTS=1 "$loader" "$consumer" 2>/dev/null | {
+        while read -r line; do
+            [ "$line" = 'libasound.so.2 => not found' ] && return 0
+        done
+        return 1
+    }
+}
+if [ -f "$here/lib/sound/libasound.so.2" ] && missing_sound; then
+    sound=$here/lib/sound
+    case "$sound" in *:*|*';'*|*'$'*) sound='$ORIGIN/lib/sound' ;; esac
+    export LD_LIBRARY_PATH="$sound${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+exec "$here"/@PROGRAM@ "$@"
 """
 MENU = r"""#!/bin/sh
 set -e
@@ -525,14 +540,18 @@ def collect_libraries(output, programs, own):
     libraries = output / "lib"
     (libraries / "sound").mkdir(parents=True)
     found, used_by = {}, {}
+    loader = sound_consumer = ""
     for program in (*programs, *own):
         for line in run("ldd", output / program, capture_output=True, text=True).stdout.splitlines():
-            name, _, path = line.strip().partition(" => ")
+            name, _, path = re.sub(r"\s+\(0x[0-9a-fA-F]+\)$", "", line.strip()).partition(" => ")
+            if not loader and name.startswith("/") and system_library(name):
+                loader = name
             if path == "not found":
                 sys.exit(f"{program} needs {name}")
             if path.startswith("/") and not name.startswith("/"):
-                found[name] = re.sub(r"\s+\(0x[0-9a-fA-F]+\)$", "", path)
-                path = found[name]
+                found[name] = path
+                if name == "libasound.so.2" and not sound_consumer:
+                    sound_consumer = program
                 if name in used_by and (name.startswith("libasound.") or not system_library(name)):
                     previous, consumer = used_by[name]
                     if previous != path and not os.path.samefile(previous, path) and not filecmp.cmp(previous, path, shallow=False):
@@ -548,7 +567,8 @@ def collect_libraries(output, programs, own):
             shutil.copy2(path, libraries / name)
         shipped[name] = path
     launcher = output / "Telegram"
-    launcher.write_text(LAUNCHER.replace("@PROGRAM@", programs[0]))
+    launcher.write_text(LAUNCHER.replace("@LOADER@", shlex.quote(loader))
+                        .replace("@CONSUMER@", shlex.quote(sound_consumer)).replace("@PROGRAM@", shlex.quote(programs[0])))
     launcher.chmod(0o755)
     return shipped
 
