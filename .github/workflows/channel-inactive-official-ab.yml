@@ -1,0 +1,772 @@
+name: ChannelSettingsUI native A/B on Telegram-pinned Loom (fork only)
+on:
+  push:
+    branches: [qa/channel-inactive-official-ab]
+permissions:
+  contents: read
+env:
+  BASE: 047ab163644014a0af16592bf66786f82d5c0bc7
+  CANDIDATE: cace8b8f7d1059291781f78fc6c89ac933e6ff10
+  LOOM_REF: 16b2ff550e243cc19cda0b6e1e1b769b3b352ffc
+  IOS_REF: ab2c2ee06f717e6dbec69c5429e68085cc60f389
+jobs:
+  native:
+    if: github.repository == 'Aerennel/telegram-macos'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 260
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arm: stock
+            revision: 047ab163644014a0af16592bf66786f82d5c0bc7
+          - arm: candidate
+            revision: cace8b8f7d1059291781f78fc6c89ac933e6ff10
+    env:
+      TELEGRAM_REF: ${{ matrix.revision }}
+      TG_ISOLATED_PROFILE: ch6779-${{ matrix.arm }}
+      ARM: ${{ matrix.arm }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Fetch QA-only harness at the workflow revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: harness
+          persist-credentials: false
+          sparse-checkout: |
+            .github/qa/channel_inactive_official_probe.py
+            .github/qa/channel_page_tests.py
+          sparse-checkout-cone-mode: false
+      - name: Verify the identical QA script
+        run: |
+          cd harness/.github/qa
+          echo '5a55f2e9d61b810525788c846269831921a23a52e573216cadfe1b7bd87f8861  channel_inactive_official_probe.py' | sha256sum -c
+          echo '374ba3f60cf0effdb8112404e3eeb2f5f2899b31ee4f55448e6040c898d85df7  channel_page_tests.py' | sha256sum -c
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.TELEGRAM_REF }}
+          path: telegram
+          persist-credentials: false
+      - name: Record runner and checkout
+        run: |
+          set -euo pipefail
+          mkdir evidence
+          uname -a | tee evidence/system.txt
+          cat /etc/os-release >> evidence/system.txt
+          nproc | tee -a evidence/system.txt
+          free -h | tee -a evidence/system.txt
+          df -h | tee -a evidence/system.txt
+          test "$(git -C telegram rev-parse HEAD)" = "$TELEGRAM_REF"
+          git -C telegram rev-parse HEAD HEAD^{tree} | tee evidence/telegram-revision.txt
+          git -C telegram status --porcelain
+      - name: Verify native document inputs and existing host/test sources before building
+        id: inputs
+        working-directory: telegram
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PYINPUT'
+          from hashlib import sha256
+          import json, os, re, subprocess
+          from pathlib import Path
+          docs=Path('packages/ChannelSettingsUI/Sources/ChannelSettingsUI/Loom')
+          res=Path('packages/LoomTelegram/Sources/LoomTelegram/Resources')
+          strings=Path('Telegram-Mac/en.lproj/Localizable.strings')
+          pinned={docs:'a8819bc5e71a2eefcc40cb8caed690e251bcd508',res:'e36acaf021c95e74eb707f66c2fe9bcd42979c03',
+                  strings:'a785a7826ef0bba64308b9efdc4589c5adfa4586',
+                  Path('packages/TelegramHost/Package.swift'):'624f3943a8975ff7b90ef8a06b72cf7c16448219',
+                  Path('packages/TelegramHost/Sources/TelegramStart/StartApp.swift'):'b3c7a5d89f193808752994b11dd9381f6ed1f351',
+                  Path('packages/AppWiring/Tests/AppWiringTests/PageWiringTests.swift'):'5b54891566d9f8a4a0c122b0f6b89a77367f23ff',
+                  Path('packages/FeatureNavigation/Tests/FeatureNavigationTests/FeatureNavigationAppActionsTests.swift'):'4b8aa6606686fbe2d9843a3240b17e8226fcad34'}
+          counts={'channel.discussion':10,'channel.groupemojipack':4,'channel.groupstickerset':7,'channel.inactive':9,
+                  'channel.reactions':10,'channel.suggestpost':13,'channel.visibility':26,'forum.settings':5,'forum.topic':21,'peerinfo.reactions':9}
+          def git(*args):
+              return subprocess.check_output(['git',*map(str,args)])
+          def need(ok,why):
+              if not ok: raise SystemExit(why)
+          for path,sha in pinned.items():
+              need(git('rev-parse','HEAD:'+str(path)).decode().strip()==sha,'unexpected official source: '+str(path))
+          inventory={}
+          for item in git('ls-tree','-rz','HEAD','--',*pinned).split(b'\0'):
+              if not item: continue
+              desc, name=item.split(b'\t',1); mode,kind,oid=desc.decode().split(); p=Path(name.decode())
+              need(mode=='100644' and kind=='blob' and p.is_file() and not p.is_symlink(),'irregular input: '+str(p))
+              raw=p.read_bytes()
+              need(git('hash-object','--no-filters','--',p).decode().strip()==oid,'worktree blob mismatch: '+str(p))
+              inventory[str(p)]={'blob':oid,'sha256':sha256(raw).hexdigest()}
+          for required in ['prelude.loom','contracts.json','TelegramLibraries.json']:
+              need(str(res/required) in inventory,'missing host resource: '+required)
+          for sub in ['modules','families']:
+              need(any((res/sub).glob('*.loom')),'missing Telegram host resource group: '+sub)
+          local={str(p) for p in docs.rglob('*') if p.is_file()}
+          official={p for p in inventory if p.startswith(str(docs)+'/')}
+          need(local==official and len(local)==34,'expected 34 exact document inputs')
+          files={p.name.removesuffix('.test.loom'):p for p in docs.rglob('*.test.loom')}
+          need(set(files)==set(counts),'wrong set of native sidecars')
+          declared={}
+          for stem,p in sorted(files.items()):
+              names=re.findall(r'^test "([^"\n]+)"\s*\{',p.read_text(),re.MULTILINE)
+              need(len(names)==len(set(names))==counts[stem] and (docs/(stem+'.loom')).is_file(),'wrong fixture '+stem)
+              declared[stem]=names
+          need(sum(map(len,declared.values()))==114,'incomplete declared cases')
+          data={'inputs':inventory,'declaredCases':declared,'isolatedProfile':os.environ['TG_ISOLATED_PROFILE'],'revision':os.environ['TELEGRAM_REF']}
+          Path('../evidence/input-manifest.json').write_text(json.dumps(data,indent=2,sort_keys=True)+'\n')
+          print('Pinned 34 documents including ten sidecars with 114 cases; pinned host entries, test sources, locale, and full resource tree.')
+          PYINPUT
+      - name: Install official build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends ca-certificates curl git python3 clang-18 lld-18 llvm-18 cmake ninja-build meson nasm gperf make patch perl pkg-config gcc \
+            libasound2-dev libpulse-dev libpipewire-0.3-dev libglib2.0-dev libgbm-dev libdrm-dev libegl-dev libgl-dev zlib1g-dev \
+            libx11-dev libxcomposite-dev libxdamage-dev libxext-dev libxfixes-dev libxrandr-dev libxtst-dev \
+            libfontconfig-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwebkit2gtk-4.1-dev \
+            libcurl4-openssl-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev xvfb xauth xdotool fonts-dejavu-core mesa-vulkan-drivers python3-xlib python3-pil x11-utils imagemagick ffmpeg
+          df -h
+      - name: Install pinned Swift from signed official release
+        run: |
+          set -euo pipefail
+          archive=swift-6.4.4-RELEASE-ubuntu24.04.tar.gz
+          url="https://download.swift.org/swift-6.4.4-release/ubuntu2404/swift-6.4.4-RELEASE/$archive"
+          install_dir="$RUNNER_TEMP/swift-6.4.4"
+          mkdir -p "$install_dir" "$RUNNER_TEMP/swift-release-keys"
+          chmod 700 "$RUNNER_TEMP/swift-release-keys"
+          curl --fail --location --retry 2 "$url" -o "$RUNNER_TEMP/$archive"
+          curl --fail --location --retry 2 "$url.sig" -o "$RUNNER_TEMP/$archive.sig"
+          curl --fail --location --retry 2 'https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x52BB7E3DE28A71BE22EC05FFEF80A866B47A981F' -o "$RUNNER_TEMP/swift-release-keys.asc"
+          gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --show-keys --with-colons "$RUNNER_TEMP/swift-release-keys.asc" | tee evidence/swift-key.txt
+          grep -Fxq 'fpr:::::::::52BB7E3DE28A71BE22EC05FFEF80A866B47A981F:' evidence/swift-key.txt
+          gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --import "$RUNNER_TEMP/swift-release-keys.asc"
+          gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --status-fd=1 --verify "$RUNNER_TEMP/$archive.sig" "$RUNNER_TEMP/$archive" 2>&1 | tee evidence/swift-signature.txt
+          sha256sum "$RUNNER_TEMP/$archive" | tee evidence/swift-archive-sha256.txt
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$install_dir"
+          mapfile -t binaries < <(find "$install_dir" -path '*/usr/bin/swift' -print)
+          test "${#binaries[@]}" -eq 1
+          bin_dir="$(dirname "${binaries[0]}")"
+          test -x "$bin_dir/swift"
+          "$bin_dir/swift" --version | tee evidence/installed-swift.txt
+          grep -q 'Swift version 6.4.4' evidence/installed-swift.txt
+          echo "$bin_dir" >> "$GITHUB_PATH"
+          echo "PINNED_SWIFT_BIN=$bin_dir" >> "$GITHUB_ENV"
+          rm "$RUNNER_TEMP/$archive" "$RUNNER_TEMP/$archive.sig"
+      - name: Verify pinned compiler toolchains
+        run: |
+          set -euo pipefail
+          export PATH="$PINNED_SWIFT_BIN:$PATH"
+          test "$(command -v swift)" = "$PINNED_SWIFT_BIN/swift"
+          swift --version | tee evidence/compilers.txt
+          grep -q 'Swift version 6.4.4' evidence/compilers.txt
+          rustup --version | tee -a evidence/compilers.txt
+          rustup toolchain install 1.101.0 --profile minimal
+          rustup default 1.101.0
+          rustc --version | tee -a evidence/compilers.txt
+          cargo --version | tee -a evidence/compilers.txt
+          clang-18 --version | tee -a evidence/compilers.txt
+      - name: Clone public sources at exact revisions
+        working-directory: telegram
+        run: |
+          set -euo pipefail
+          git config --global url.https://github.com/.insteadOf git@github.com:
+          git submodule update --init -- packages/Loom third-party/widget-sandbox submodules/tlottie submodules/tg_owt submodules/tgcalls submodules/libprisma third-party/twidget submodules/tinyasr submodules/nova
+          # TelegramCoreBackend now declares LocalAgent unconditionally, including Linux.
+          git submodule update --init --recursive -- tools/agent-harness
+          test "$(git rev-parse HEAD:tools/agent-harness)" = 28f4c12ce769e84a6045f62d198388edc10147b9
+          test "$(git -C tools/agent-harness rev-parse HEAD)" = "$(git rev-parse HEAD:tools/agent-harness)"
+          test "$(git -C tools/agent-harness rev-parse HEAD:third-party/agent-desktop)" = b0b7277bea09b770ef9d1fb45aad667bc432cd57
+          test "$(git -C tools/agent-harness/third-party/agent-desktop rev-parse HEAD)" = b0b7277bea09b770ef9d1fb45aad667bc432cd57
+          test "$(git -C tools/agent-harness hash-object Packages/LocalAgent/Package.swift)" = edd27a2521d5df42768d1faad404f1196b03c2c8
+          test "$(git -C tools/agent-harness hash-object Packages/AgentAccessibility/Package.swift)" = c4cae96a73ceee017881043105481479272703e5
+          git -C tools/agent-harness submodule status --recursive | tee ../evidence/dictator-submodules.txt
+          git clone --filter=blob:none --single-branch --branch loom-macos-pin https://github.com/TelegramMessenger/Telegram-iOS.git submodules/telegram-ios
+          git -C submodules/telegram-ios checkout --detach "$IOS_REF"
+          test "$(git -C submodules/telegram-ios rev-parse HEAD)" = "$IOS_REF"
+          git -C submodules/telegram-ios submodule update --init -- third-party/mtproto-engine third-party/td/td
+          test "$(git -C packages/Loom rev-parse HEAD)" = "$LOOM_REF"
+          git submodule status | tee ../evidence/submodules.txt
+          git -C submodules/telegram-ios rev-parse HEAD | tee ../evidence/ios-revision.txt
+          for p in third-party/mtproto-engine third-party/td/td; do
+            printf '%s ' "$p"; git -C "submodules/telegram-ios/$p" rev-parse HEAD
+          done | tee ../evidence/ios-submodules.txt
+          df -h | tee ../evidence/disk-after-sources.txt
+      - name: Verify unmodified Telegram-pinned Loom and record public engine provenance
+        working-directory: telegram
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/verify-official-loom" <<'SH'
+          set -euo pipefail
+          root="$GITHUB_WORKSPACE/telegram"
+          dir="$root/packages/Loom"
+          f=Sources/LoomUI/Renderer/RustHostedPage.swift
+          sha=4f6a571e32a69fd265d755c8a7ae72da163eb073
+          test "$(git -C "$root" rev-parse HEAD)" = "$TELEGRAM_REF"
+          test "$(git -C "$root" ls-tree HEAD -- packages/Loom)" = "$(printf '160000 commit %s\tpackages/Loom' "$LOOM_REF")"
+          test "$(git -C "$dir" rev-parse HEAD)" = "$LOOM_REF"
+          test "$(git -C "$dir" rev-parse "HEAD:$f")" = "$sha"
+          test "$(git -C "$dir" hash-object --no-filters "$f")" = "$sha"
+          git -C "$dir" diff --exit-code HEAD -- .
+          grep -Fq 'screen.runtime.pagePath(to: element, &known)' "$dir/$f"
+          grep -Fq 'ProcessInfo.processInfo.environment["TG_RUST_UI_PAGES"] != "0"' "$dir/$f"
+          test -z "${TG_RUST_UI_PAGES+x}"
+          test -n "$TG_ISOLATED_PROFILE"
+          SH
+          cat > "$RUNNER_TEMP/verify-official-host" <<'SH'
+          set -euo pipefail
+          root="$GITHUB_WORKSPACE/telegram"
+          git -C "$root" diff --exit-code HEAD -- packages/TelegramHost/Package.swift packages/TelegramHost/Sources/TelegramStart/StartApp.swift packages/AppWiring/Tests/AppWiringTests/PageWiringTests.swift packages/FeatureNavigation/Tests/FeatureNavigationTests/FeatureNavigationAppActionsTests.swift
+          SH
+          bash "$RUNNER_TEMP/verify-official-loom"
+          bash "$RUNNER_TEMP/verify-official-host"
+          test "$(git rev-parse HEAD:submodules/telegram-ios)" = 15e220fd7dcc1fe8b358e0f2857dbd1ad13aa159
+          test "$(git -C submodules/telegram-ios rev-parse HEAD)" = "$IOS_REF"
+          grep -Fq -- '--branch loom-macos-pin https://github.com/TelegramMessenger/Telegram-iOS.git' packages/TelegramHost/README.md
+          printf '%s\n' "Telegram $TELEGRAM_REF; unchanged official Loom gitlink and checkout $LOOM_REF." \
+            "Engine source: README public Telegram-iOS/loom-macos-pin, pinned here to $IOS_REF; NOT the private superproject gitlink 15e220fd7dcc1fe8b358e0f2857dbd1ad13aa159." \
+            "Installed AppAction inputs are offline DEBUG-only host probes, not server quota responses; clean full-app runs have no probe." \
+            "Official default page-renderer selection: TG_RUST_UI_PAGES unset. Isolated sample profile: $TG_ISOLATED_PROFILE." | tee ../evidence/official-pins.txt
+          git submodule status packages/Loom | tee -a ../evidence/official-pins.txt
+      - name: Stage engine from official public branch
+        working-directory: telegram
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/verify-official-loom"
+          export CC=clang-18 CXX=clang++-18
+          python3 -B tools/engine/stage.py --jobs 3 "$RUNNER_TEMP/telegram-engine" 2>&1 | tee ../evidence/stage.log
+          test -f "$RUNNER_TEMP/telegram-engine/Package.swift"
+          test -f "$RUNNER_TEMP/telegram-engine/native/Cargo.toml"
+          # The official engine README explicitly permits deleting the unpacked Lean cache after staging.
+          if [ -d "$RUNNER_TEMP/telegram-engine/cache/lean-4.36.0" ]; then rm -rf "$RUNNER_TEMP/telegram-engine/cache/lean-4.36.0"; fi
+          df -h | tee ../evidence/disk-after-stage.txt
+      - name: Build the Telegram Rust bridge required by LoomDesktop
+        working-directory: telegram
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/verify-official-loom"
+          export CC=clang-18 CXX=clang++-18 CARGO_BUILD_JOBS=3
+          bash rust/app/build.sh 2>&1 | tee ../evidence/driver-rust-bridge.log
+          test -s rust/app/build/libloom_bridge.a
+          sha256sum rust/app/build/libloom_bridge.a | tee ../evidence/driver-rust-bridge-sha256.txt
+          echo "LOOM_RUST_LIBRARY=$PWD/rust/app/build" >> "$GITHUB_ENV"
+      - name: Build the required official LoomDesktop mock driver host
+        id: host
+        working-directory: telegram/packages/Loom/Devkit/desktop
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/verify-official-loom"
+          export CC=clang-18 CXX=clang++-18 CARGO_BUILD_JOBS=3 LOOM_SWIFT_FLAGS="--jobs 3"
+          # The documented generic x86_64 package is enough for the mock driver.
+          # Capture remains enabled; do not omit any driver checks.
+          LOOM_HOST_AVX2=0 ./package.sh 2>&1 | tee ../../../../../evidence/loom-desktop-build.log
+          desktop="$(realpath dist/LoomDesktop/LoomDesktop)"
+          test -x "$desktop"
+          ldd "$desktop" | tee ../../../../../evidence/loom-desktop-libraries.txt
+          if grep -Fq 'not found' ../../../../../evidence/loom-desktop-libraries.txt; then echo 'Missing runtime library' >&2; exit 1; fi
+          sha256sum "$desktop" | tee ../../../../../evidence/loom-desktop-sha256.txt
+          echo "LOOM_DESKTOP=$desktop" >> "$GITHUB_ENV"
+          df -h | tee ../../../../../evidence/disk-after-loom-desktop.txt
+      - name: Run official inactive-channel driver first
+        id: driver
+        working-directory: telegram
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/verify-official-loom"
+          xvfb-run -a -s '-screen 0 1600x1200x24' timeout 1800 tools/loom/loom drive channel.inactive --day --json 2>&1 | tee ../evidence/driver-day.log
+          xvfb-run -a -s '-screen 0 1600x1200x24' timeout 1800 tools/loom/loom drive channel.inactive --night --json 2>&1 | tee ../evidence/driver-night.log
+          df -h | tee ../evidence/disk-after-driver.txt
+      - name: Run every native LoomDesktop sidecar under Xvfb (114 cases)
+        id: documents
+        if: ${{ !cancelled() && steps.driver.outcome == 'success' }}
+        working-directory: telegram
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/verify-official-loom"
+          sha256sum --check ../evidence/loom-desktop-sha256.txt
+          xvfb-run -a -s '-screen 0 1600x1200x24' python3 -B - <<'PYTEST'
+          from pathlib import Path
+          import json,os,re,subprocess
+          root=Path.cwd()
+          evidence=root.parent/'evidence'
+          docs=root/'packages/ChannelSettingsUI/Sources/ChannelSettingsUI/Loom'
+          prelude=root/'packages/LoomTelegram/Sources/LoomTelegram/Resources/prelude.loom'
+          strings=root/'Telegram-Mac/en.lproj/Localizable.strings'
+          declared=json.loads((evidence/'input-manifest.json').read_bytes())['declaredCases']
+          dest=evidence/'document-tests'; dest.mkdir()
+          home=Path(os.environ['RUNNER_TEMP'])/'isolated-docs'
+          env={**os.environ,'TZ':'UTC','LC_ALL':'C.UTF-8','HOME':str(home),'XDG_RUNTIME_DIR':str(home/'runtime'),
+               'XDG_CACHE_HOME':str(home/'cache'),'XDG_DATA_HOME':str(home/'data'),'XDG_CONFIG_HOME':str(home/'config')}
+          for k in ('HOME','XDG_RUNTIME_DIR','XDG_CACHE_HOME','XDG_DATA_HOME','XDG_CONFIG_HOME'):
+              Path(env[k]).mkdir(mode=0o700,parents=True,exist_ok=True)
+          if not env.get('XAUTHORITY') or not Path(env['XAUTHORITY']).is_file(): raise SystemExit('missing Xvfb authorization')
+          results={}
+          for stem,names in sorted(declared.items()):
+              expected=len(names)
+              cmd=[env['LOOM_DESKTOP'],'--test',str(docs/(stem+'.test.loom')),'--prelude',str(prelude),'--strings',str(strings)]
+              run=subprocess.run(['timeout','--kill-after=20s','600s',*cmd],cwd=root,env=env,capture_output=True)
+              (dest/(stem+'.stdout')).write_bytes(run.stdout); (dest/(stem+'.stderr')).write_bytes(run.stderr)
+              stdout=run.stdout.decode(errors='replace')
+              lines=re.findall(r'^([0-9]+) passed, ([0-9]+) failed$',stdout,re.MULTILINE)
+              ok=run.returncode==0 and lines==[(str(expected),'0')]
+              results[stem]={'expected':expected,'nativeSummary':lines,'exit':run.returncode,'ok':ok,'argv':cmd}
+              print(stem,expected,lines,run.returncode,flush=True)
+              if not ok: print((stdout+'\n'+run.stderr.decode(errors='replace'))[-6000:],flush=True)
+          (dest/'results.json').write_text(json.dumps(results,indent=2)+'\n')
+          if len(results)!=10 or sum(v['expected'] for v in results.values())!=114 or not all(v['ok'] for v in results.values()):
+              raise SystemExit('native sidecar failure or missing receipts')
+          print('Native executable receipts: 10/10 files, 114/114 tests; no filtered tests.')
+          PYTEST
+      - name: Run the separate official compiler check on all 34 inputs
+        id: compiler
+        if: ${{ !cancelled() && steps.driver.outcome == 'success' }}
+        working-directory: telegram
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/verify-official-loom"
+          export CC=clang-18 CXX=clang++-18 CARGO_BUILD_JOBS=3
+          python3 -B - <<'PYCHECK'
+          from pathlib import Path
+          import json,subprocess
+          root=Path.cwd(); evidence=root.parent/'evidence'
+          docs=root/'packages/ChannelSettingsUI/Sources/ChannelSettingsUI/Loom'
+          cmd=[str(root/'tools/loom/loom'),'check',str(docs),'--repo',str(root),'--json']
+          with (evidence/'check.stdout').open('wb') as out,(evidence/'check.stderr').open('wb') as err:
+              proc=subprocess.run(['timeout','--kill-after=20s','2400s',*cmd],cwd=root,stdout=out,stderr=err)
+          try: data=json.loads((evidence/'check.stdout').read_bytes())
+          except (ValueError,UnicodeDecodeError): data=None
+          ok=(proc.returncode==0 and isinstance(data,dict) and data.get('ok') is True and data.get('files')==34 and data.get('checked')==34
+              and isinstance(data.get('nodes'),int) and data['nodes']>0 and isinstance(data.get('issues'),list)
+              and all(isinstance(issue,dict) and issue.get('severity') not in {'error','skipped'} for issue in data['issues']))
+          summary={'ok':ok,'exit':proc.returncode,'receipt':data,'argv':cmd}
+          (evidence/'compiler-results.json').write_text(json.dumps(summary,indent=2)+'\n')
+          if not ok:
+              print((evidence/'check.stdout').read_text(errors='replace')[-6000:]); print((evidence/'check.stderr').read_text(errors='replace')[-6000:])
+              raise SystemExit('failed or incomplete official compiler check')
+          print('Official loom check:',data['checked'],'/',data['files'],'files;',data['nodes'],'nodes;',len(data['issues']),'reported issues (full JSON retained).')
+          PYCHECK
+      - name: Check the project-wide Loom document baseline with the official compiler
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        working-directory: telegram
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/verify-official-loom"
+          export CC=clang-18 CXX=clang++-18 CARGO_BUILD_JOBS=3
+          timeout 2400 python3 -B tools/lint-loom-check --ci 2>&1 | tee ../evidence/lint-loom-check.log
+      - name: Build full Debug Telegram with Telegram’s unmodified official Loom gitlink
+        if: ${{ !cancelled() && steps.driver.outcome == 'success' }}
+        id: build
+        working-directory: telegram
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/verify-official-loom"
+          export CC=clang-18 CXX=clang++-18
+          python3 -B packages/TelegramHost/build.py --engine "$RUNNER_TEMP/telegram-engine" --configuration debug --jobs 3 2>&1 | tee ../evidence/build.log
+          app="$(tail -n1 ../evidence/build.log)"
+          test -x "$app"
+          test "$(basename "$app")" = Telegram
+          realpath "$app" | tee ../evidence/program.txt
+          sha256sum "$app" | tee ../evidence/program-sha256.txt
+          ldd "$app" | tee ../evidence/program-libraries.txt
+          if grep -Fq 'not found' ../evidence/program-libraries.txt; then echo 'Missing runtime library' >&2; exit 1; fi
+          df -h | tee ../evidence/disk-after-build.txt
+      - name: Clean full app normal sample before-or-after screenshots
+        id: clean
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: telegram
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/verify-official-loom"
+          app="$(cat ../evidence/program.txt)"
+          here="$(realpath ../evidence)"
+          probe="$(realpath ../harness/.github/qa/channel_inactive_official_probe.py)"
+          xvfb-run -a -s '-screen 0 1280x1000x24' python3 -B "$probe" run --phase clean --app "$app" --out "$here/native-ui" 2>&1 | tee "$here/clean-ui.log"
+      - name: Verify narrow night modal, Escape and repeated opening in the clean full app
+        if: ${{ !cancelled() && steps.clean.outcome == 'success' }}
+        working-directory: telegram
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/verify-official-loom"
+          app="$(cat ../evidence/program.txt)"
+          here="$(realpath ../evidence)"
+          xvfb-run -a -s '-screen 0 1280x1000x24' python3 -B - "$app" "$here/narrow-and-reopen" <<'PY'
+          import hashlib, json, os, re, subprocess, sys, tempfile
+          from pathlib import Path
+          from PIL import Image
+          app, out = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
+          out.mkdir(parents=True, exist_ok=False)
+          page = 'channel.inactive'
+          def need(ok, what):
+              if not ok: raise RuntimeError(what)
+          def invoke(label, args, data=None):
+              dst = out / label; dst.mkdir()
+              with tempfile.TemporaryDirectory(prefix='channel6779-') as name:
+                  d=Path(name); sample=d/'sample'; sample.mkdir()
+                  cmd=[str(app),'--root',str(d/'root'),'--sample',str(sample),'--night','--size','600x720']
+                  if data is not None:
+                      requests=d/'pages'; requests.write_text(data); cmd+=['--pages',str(requests)]
+                  cmd += args
+                  env=os.environ | {'HOME':name,'XDG_DATA_HOME':str(d/'data'),'XDG_CONFIG_HOME':str(d/'config'),
+                      'XDG_CACHE_HOME':str(d/'cache'),'TG_OFFLINE_SEED_ONLINE':'1','TG6779_PROBE':'0'}
+                  env['TG_ISOLATED_PROFILE']='c6779-'+env['ARM'][0]+'-'+os.urandom(8).hex()
+                  need(re.fullmatch('[a-z0-9-]{1,32}',env['TG_ISOLATED_PROFILE']) and 'TG_RUST_UI_PAGES' not in env, 'not using the isolated default renderer')
+                  (dst/'profile.txt').write_text(env['TG_ISOLATED_PROFILE']+'\n')
+                  r=subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, timeout=220)
+                  log=r.stdout.decode(errors='replace').replace(name,'<sample>')
+                  (dst/'app.log').write_text(log)
+                  need(r.returncode==0, f'{label} Telegram returned {r.returncode}')
+                  need('TG6779_EVIDENCE ' not in log and 'unknown key escape' not in log.lower(), f'{label}: unexpected probe or unsupported key')
+                  return log
+          def shot(label, args):
+              p=out/label; png=p/'native.png'; tree=p/'tree.json'
+              invoke(label,args+['--shot',str(png),'--tree',str(tree)])
+              with Image.open(png) as im:
+                  im.load(); size=im.size
+                  need(im.format=='PNG' and 380<=size[0]<=800 and size[1]>=500,f'{label} expected narrow window, got {size}')
+              rows=json.loads(tree.read_text())
+              need(isinstance(rows,list) and rows, f'{label}: no native inspector rows')
+              visible=[r for r in rows if isinstance(r,dict) and r.get('visible') is not False]
+              tokens={f'{k}:{v.strip().lower()}' for r in visible for k in ('id','text','label','title')
+                      if isinstance((v:=r.get(k)),str) and v.strip()}
+              need(len(tokens)>=2,f'{label}: no identifiable native UI')
+              return tokens, {'size':size,'visibleRows':len(visible),'nativePngSha256':hashlib.sha256(png.read_bytes()).hexdigest()}
+          base,b=shot('main-control',['--wait','14'])
+          before,o=shot('open',['--open',page,'--wait','14'])
+          after,c=shot('escape',['--open',page,'--wait','14','--key','escape','--wait','1'])
+          markers={'id:_id_loading','id:_id_text','id:_id_premium'}
+          markers.update(k+':'+x for k in ('text','label','title') for x in ('least active','limit reached','too many groups and channels'))
+          witnesses=(before-base)&markers
+          need(witnesses,'No page-specific native marker unique to the open modal versus main control')
+          need(not witnesses & after, 'Inactive-channel modal still visible after Escape')
+          need(len(after & base)>=2 and b['size']==c['size']==o['size'] and o['nativePngSha256']!=c['nativePngSha256'],
+               'Could not distinguish the dismissed modal and an actual main-window control')
+          data=(json.dumps({'id':page,'state':{'reason':'Join.ChannelsTooMuch'}})+'\n')*2
+          s=out/'reopen'
+          log=invoke('reopen',['--shot',str(s/'survey.png'),'--wait','1000000'],data)
+          events=[]; reported=[]
+          for line in log.splitlines():
+              m=re.fullmatch(r'page-(ready|opens|shown|refused|closed|end)(?: (.*))?',line.strip())
+              if not m: continue
+              kind,rest=m.groups(); events.append(kind)
+              if kind in ('opens','closed'): need(rest==page,'Wrong page in survey: '+str(rest))
+              if kind=='shown':
+                  obj=json.loads(rest); need(isinstance(obj.get('texts'),list) and obj.get('count',0)>0,'Empty native page survey')
+                  reported.append({'count':obj['count'],'texts':obj['texts'],'kinds':obj.get('kinds')})
+          need(events==['ready','opens','shown','closed','opens','shown','closed','end'], 'Expected two complete open/use-close cycles; got '+str(events))
+          need(len(reported)==2, 'Missing repeated survey evidence')
+          result=dict(isolatedProfiles={d.name:(d/'profile.txt').read_text().strip() for d in out.iterdir() if d.is_dir()},rustPageOverride=None,control=b,opened=o,escape=c,modalWitnesses=sorted(witnesses),sharedMainMarkers=len(after & base),reopened=reported,eventOrder=events)
+          (out/'verified.json').write_text(json.dumps(result,ensure_ascii=False,indent=2)+'\n')
+          print(json.dumps(result,ensure_ascii=False,sort_keys=True))
+          PY
+      - name: Install same disposable DEBUG-only host entry on both arms
+        id: overlay
+        if: ${{ !cancelled() && steps.clean.outcome == 'success' }}
+        working-directory: telegram
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/verify-official-loom"
+          bash "$RUNNER_TEMP/verify-official-host"
+          git diff --name-only --ignore-submodules=all | sort > ../evidence/before-overlay-files.txt
+          python3 -B ../harness/.github/qa/channel_inactive_official_probe.py install --root "$PWD"
+          git diff --name-only --ignore-submodules=all | sort > ../evidence/after-overlay-files.txt
+          comm -13 ../evidence/before-overlay-files.txt ../evidence/after-overlay-files.txt | tee ../evidence/overlay-only-files.txt
+          test "$(wc -l < ../evidence/overlay-only-files.txt)" -eq 2
+          grep -Fxq 'packages/TelegramHost/Package.swift' ../evidence/overlay-only-files.txt
+          grep -Fxq 'packages/TelegramHost/Sources/TelegramStart/StartApp.swift' ../evidence/overlay-only-files.txt
+          git diff --binary -- packages/TelegramHost/Package.swift packages/TelegramHost/Sources/TelegramStart/StartApp.swift | tee ../evidence/qa-only-host.patch
+          git diff --check -- packages/TelegramHost/Package.swift packages/TelegramHost/Sources/TelegramStart/StartApp.swift
+      - name: Build full app with disposable QA-only host entry
+        id: probe_build
+        if: ${{ !cancelled() && steps.overlay.outcome == 'success' }}
+        working-directory: telegram
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/verify-official-loom"
+          export CC=clang-18 CXX=clang++-18
+          python3 -B packages/TelegramHost/build.py --only-app --engine "$RUNNER_TEMP/telegram-engine" --configuration debug --jobs 3 2>&1 | tee ../evidence/probe-build.log
+          app="$(tail -n1 ../evidence/probe-build.log)"
+          test -x "$app"
+          realpath "$app" | tee ../evidence/probe-program.txt
+          sha256sum "$app" | tee ../evidence/probe-program-sha256.txt
+          ldd "$app" | tee ../evidence/probe-program-libraries.txt
+          if grep -Fq 'not found' ../evidence/probe-program-libraries.txt; then echo 'Missing runtime library' >&2; exit 1; fi
+      - name: Native action path on actual offline sample app
+        id: probe_run
+        if: ${{ !cancelled() && steps.probe_build.outcome == 'success' }}
+        working-directory: telegram
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/verify-official-loom"
+          app="$(cat ../evidence/probe-program.txt)"
+          here="$(realpath ../evidence)"
+          probe="$(realpath ../harness/.github/qa/channel_inactive_official_probe.py)"
+          xvfb-run -a -s '-screen 0 1280x1000x24' python3 -B "$probe" run --phase instrumented --app "$app" --out "$here/native-ui" 2>&1 | tee "$here/production-action.log"
+          test "$(find "$here/native-ui" -name pass.json | wc -l)" -eq 6
+      - name: Restore exactly the fork-only probe sources before existing Swift tests
+        id: restore
+        if: ${{ !cancelled() && steps.overlay.outcome != 'skipped' }}
+        working-directory: telegram
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/verify-official-loom"
+          git restore --source="$TELEGRAM_REF" -- packages/TelegramHost/Package.swift packages/TelegramHost/Sources/TelegramStart/StartApp.swift
+          git diff --exit-code -- packages/TelegramHost/Package.swift packages/TelegramHost/Sources/TelegramStart/StartApp.swift
+          bash "$RUNNER_TEMP/verify-official-host"
+      - name: Run issue-named PageWiring tests on original app sources with Telegram-pinned Loom
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: telegram
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/verify-official-loom"
+          export CC=clang-18 CXX=clang++-18
+          bash "$RUNNER_TEMP/verify-official-host"
+          app="$(cat ../evidence/program.txt)"
+          here="$(realpath ../evidence)"
+          runner="$(realpath ../harness/.github/qa/channel_page_tests.py)"
+          xvfb-run -a -s '-screen 0 1280x1000x24' python3 -B "$runner" --root "$PWD" --engine "$RUNNER_TEMP/telegram-engine" --app "$app" --out "$here" --jobs 3 2>&1 | tee "$here/page-wiring-run.log"
+      - name: Run existing FeatureNavigation typed-key test on original sources
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: telegram
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/verify-official-loom"
+          bash "$RUNNER_TEMP/verify-official-host"
+          export CC=clang-18 CXX=clang++-18
+          xvfb-run -a -s '-screen 0 1280x1000x24' python3 -B - <<'PYKEY'
+          import importlib.util,json,os,re,subprocess
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          root=Path.cwd(); out=root.parent/'evidence'; engine=Path(os.environ['RUNNER_TEMP'])/'telegram-engine'
+          app=Path((out/'program.txt').read_text().strip())
+          spec=importlib.util.spec_from_file_location('tg6779_key_build',root/'packages/TelegramHost/build.py')
+          build=importlib.util.module_from_spec(spec); spec.loader.exec_module(build)
+          if build.SYSTEM!='Linux' or not app.is_file(): raise SystemExit('native app needed before key test')
+          os.environ.pop('CARGO_BUILD_TARGET',None)
+          native=build.engine_library(engine,3); window=build.window_library(3); bridge=root/'rust/app/build'
+          env={**os.environ,**build.variables(engine,window,native),'LOOM_RUST_LIBRARY':str(bridge)}
+          env['TG_ISOLATED_PROFILE']='c6779-key-'+os.urandom(8).hex()
+          deps=[app.parent,window,native,bridge,env['CLIENT_CALLS_LIBRARY'],env['VOICE_OPUS_LIBRARY']]
+          env['LD_LIBRARY_PATH']=os.pathsep.join(map(str,deps))+(':'+env['LD_LIBRARY_PATH'] if env.get('LD_LIBRARY_PATH') else '')
+          package=root/'packages/FeatureNavigation'; cls='FeatureNavigationAppActionsTests'; method='testFeatureNavigationAppActionsRegisterByTypedKey'
+          xml=out/'feature-key.xml'; log=out/'feature-key.log'
+          cmd=['swift','test','--package-path',str(package),'--scratch-path',str(root/'packages/TelegramHost/.build'),
+               '--configuration','debug','--jobs','3','--manifest-cache','none','--filter',cls+'/'+method+'$',
+               '--parallel','--num-workers','1','--verbose','--xunit-output',str(xml),'-Xswiftc','-D'+build.app_information(build.PACKAGE,'Debug')['SOURCE'],
+               '-Xswiftc','-use-ld=lld','-Xlinker','-z','-Xlinker','nostart-stop-gc','-Xlinker','-lfreetype','-Xlinker','-lfontconfig']
+          with log.open('wb') as f: proc=subprocess.run(cmd,cwd=package,env=env,stdout=f,stderr=subprocess.STDOUT)
+          output=log.read_text(errors='replace'); print('\n'.join(output.splitlines()[-60:]),flush=True)
+          if proc.returncode: raise SystemExit(proc.returncode)
+          cases=list(ET.parse(xml).iter('testcase'))
+          if len(cases)!=1 or not cases[0].get('classname','').endswith(cls) or cases[0].get('name','').split('(')[0]!=method or any(e.tag.rsplit('}',1)[-1] in {'skipped','failure','error'} for e in cases[0]): raise SystemExit('wrong typed-key XCTest XML')
+          if not re.search(r"""Test Case ['"](?:[^'"]*\.)?"""+re.escape(cls+'.'+method)+r"""['"] passed\b""",output): raise SystemExit('no actual typed-key passed receipt')
+          (out/'feature-key-passed.json').write_text(json.dumps({'test':cls+'.'+method,'argv':cmd,'exit':proc.returncode})+'\n')
+          print('Passed:',cls+'.'+method)
+          PYKEY
+      - name: Confirm no QA mutation remains in official sources or pinned Loom
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: telegram
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/verify-official-loom"
+          bash "$RUNNER_TEMP/verify-official-host"
+          git diff --exit-code HEAD -- packages/ChannelSettingsUI tools/lint-swift-size.baseline.json
+          git status --porcelain --untracked-files=no | tee ../evidence/final-tracked-status.txt
+      - name: Preserve exact logs and native screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: channel-inactive-${{ matrix.arm }}-official-evidence
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 7
+  lints:
+    if: github.repository == 'Aerennel/telegram-macos'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.BASE }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 4
+          path: candidate
+          persist-credentials: false
+      - name: Fetch lint prerequisites at their unmodified official gitlinks
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C base rev-parse HEAD)" = "$BASE"
+          test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE"
+          git config --global url.https://github.com/.insteadOf git@github.com:
+          for arm in base candidate; do
+            git -C "$arm" submodule update --init --depth 1 -- packages/Loom tools/agent-harness
+          done
+      - name: Actual official lints and localization A/B
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p lint-evidence
+          git -C candidate diff --raw --no-abbrev "$BASE" "$CANDIDATE" | tee lint-evidence/delta.txt
+          python3 - <<'DELTA'
+          from pathlib import Path
+          rows=Path('lint-evidence/delta.txt').read_text().splitlines()
+          expected=[":100644 100644 ef66ae125f5e22eadc5f645a15e38def85491fb3 657802e3487e341d73f9734069def978e997f2cd M\tpackages/ChannelSettingsUI/Sources/ChannelSettingsUI/InactiveChannelsUI/InactiveChannelsAppActions.swift",
+                    ":100644 100644 f3b64b88f29ca694baead5f0d2674b78bc2e7475 d71d3e1d780668c911d7d6db543523d23be168bc M\ttools/lint-swift-size.baseline.json"]
+          if rows!=expected: raise SystemExit('unexpected A/B tree delta: '+repr(rows))
+          DELTA
+          python3 -B - <<'PY'
+          import hashlib,json,os,pathlib,subprocess
+          evidence=pathlib.Path('lint-evidence')
+          names=['lint-swift-size','lint-deps','lint-libraries','lint-platform','lint-skin-coverage','lint-skin-branches','lint-native-ui','lint-screen-registrations','lint-postbox']
+          statuses={}
+          bad=False
+          counts=[]
+          patches=[]
+          for arm in ['base','candidate']:
+            counts.append(json.loads(subprocess.check_output(['python3','-B','tools/lint-swift-size','--json'],cwd=arm)))
+            (evidence/(arm+'-size-counts.json')).write_text(json.dumps(counts[-1],indent=2))
+          print('Swift total',counts[0]['total'],counts[1]['total'])
+          assert counts[0]['total']-counts[1]['total']==16
+          expected=dict(counts[0]['units']); expected['packages/ChannelSettingsUI:sources']-=16; assert counts[1]['units']==expected
+          for name in names:
+            vals=[]
+            for arm in ['base','candidate']:
+              extra=['--base',os.environ['BASE']] if name=='lint-native-ui' else []
+              proc=subprocess.run(['python3','-B','tools/'+name,'--ci',*extra],cwd=arm,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+              (evidence/(arm+'-'+name+'.log')).write_bytes(proc.stdout)
+              vals.append(proc.returncode)
+              print(name,arm,'exit',proc.returncode)
+              if proc.returncode:
+                print(proc.stdout.decode(errors='replace'))
+                bad=True
+            statuses[name]=vals
+          for arm in ['base','candidate']:
+            validate=subprocess.run(['python3','-B','tools/l10n','gen','--check','--check-translations'],cwd=arm,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+            (evidence/(arm+'-l10n-check.log')).write_bytes(validate.stdout)
+            if validate.returncode: bad=True
+            proc=subprocess.run(['python3','-B','tools/l10n','gen'],cwd=arm,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+            (evidence/(arm+'-l10n.log')).write_bytes(proc.stdout)
+            patch=subprocess.check_output(['git','diff','--binary','--ignore-submodules=all'],cwd=arm)
+            (evidence/(arm+'-l10n.patch')).write_bytes(patch)
+            patches.append(patch)
+            print(arm,'l10n exit',proc.returncode,'patch bytes',len(patch),'SHA256',hashlib.sha256(patch).hexdigest())
+            if proc.returncode or patch: bad=True
+          assert patches[0]==patches[1]
+          (evidence/'statuses.json').write_text(json.dumps(statuses,indent=2))
+          if bad: raise SystemExit(1)
+          PY
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: channel-settings-lint-evidence
+          path: lint-evidence/
+          if-no-files-found: warn
+          retention-days: 7
+  compare-native-evidence:
+    if: github.repository == 'Aerennel/telegram-macos' && !cancelled()
+    needs: native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Fetch both sets of native receipts from this run only
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: channel-inactive-*-official-evidence
+          path: paired
+      - name: Install PNG comparison tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends python3-pil
+      - name: Compare original inputs and observed stock/candidate behavior, not incidental pixels or timestamps
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -B - <<'PYPAIR'
+          from pathlib import Path
+          from PIL import Image,ImageChops,ImageDraw
+          import json,re
+          def jobject(path):
+              return json.loads(path.read_bytes())
+          states=[]
+          for arm in ('stock','candidate'):
+              root=Path('paired')/('channel-inactive-'+arm+'-official-evidence')
+              manifest=jobject(root/'input-manifest.json'); docs=jobject(root/'document-tests/results.json')
+              compiler=jobject(root/'compiler-results.json'); tests=jobject(root/'page-wiring-passed.json')
+              key=jobject(root/'feature-key-passed.json')
+              if not compiler['ok'] or not all(v['ok'] for v in docs.values()) or len(tests)!=5 or key['exit']!=0:
+                  raise SystemExit('missing compiler or native test evidence: '+arm)
+              scenes={}
+              profiles=set()
+              for f in sorted((root/'native-ui').glob('*/pass.json')):
+                  x=jobject(f); k=f.parent.name
+                  if x['rustPageOverride'] is not None or not re.fullmatch('[a-z0-9-]{1,32}',x['isolatedProfile']) or x['isolatedProfile'] in profiles:
+                      raise SystemExit('wrong renderer or reused profile: '+k)
+                  profiles.add(x['isolatedProfile'])
+                  if not (f.parent/'native.png').is_file() or not (f.parent/'tree.json').is_file():
+                      raise SystemExit('missing original screenshot or tree: '+k)
+                  scenes[k]={field:x[field] for field in ('pngSize','matchedLabels','screenElementIDs')}
+                  if 'productionActionReceipt' in x: scenes[k]['action']=x['productionActionReceipt']
+              if len(scenes)!=6: raise SystemExit('expected two clean scenes and four instrumented actions')
+              narrow=jobject(root/'narrow-and-reopen/verified.json')
+              isolated=list(narrow['isolatedProfiles'].values())
+              if len(isolated)!=4 or len(set(isolated)|profiles)!=10 or narrow['rustPageOverride'] is not None: raise SystemExit('wrong narrow profiles')
+              narrow_effects={'size':narrow['opened']['size'],'closedSize':narrow['escape']['size'],
+                              'modalWitnesses':narrow['modalWitnesses'],'eventOrder':narrow['eventOrder']}
+              states.append({'declaredCases':manifest['declaredCases'],'inputs':manifest['inputs'],'scenes':scenes,'narrow':narrow_effects,
+                             'documents':{stem:r['nativeSummary'] for stem,r in docs.items()},'compiler':[compiler['receipt']['files'],compiler['receipt']['checked']],
+                             'pageWiring':tests,'featureKey':key['test']})
+          roots={arm:Path('paired')/('channel-inactive-'+arm+'-official-evidence') for arm in ('stock','candidate')}
+          def shots(root):
+              paths=[*sorted((root/'native-ui').glob('*/native.png')),*sorted((root/'narrow-and-reopen').glob('*/native.png'))]
+              return {str(p.relative_to(root)):p for p in paths}
+          left,right=shots(roots['stock']),shots(roots['candidate'])
+          if set(left)!=set(right) or len(left)!=9: raise SystemExit('expected nine native stock/candidate screenshot pairs')
+          visual=Path('paired-visual'); visual.mkdir(); pixels={}; geometry={}
+          def witnesses(path):
+              ident={'_id_loading','_id_text','_id_premium'}
+              labels={'least active','limit reached','too many groups and channels'}
+              result=[]
+              for row in jobject(path.with_name('tree.json')):
+                  if not isinstance(row,dict) or row.get('visible') is False: continue
+                  key=row.get('id'); names=[row.get(x) for x in ('text','label','title')]
+                  if key not in ident and not any(isinstance(v,str) and v.strip().lower() in labels for v in names): continue
+                  result.append({k:row[k] for k in ('id','text','label','title','frame','bounds','kind') if k in row})
+              return sorted(result,key=lambda r:json.dumps(r,sort_keys=True))
+          for key,path in left.items():
+              with Image.open(path) as a,Image.open(right[key]) as b:
+                  if a.format!=b.format or a.format!='PNG' or a.size!=b.size: raise SystemExit('image dimensions/format differ: '+key)
+                  a,b=a.convert('RGB'),b.convert('RGB')
+              d=ImageChops.difference(a,b)
+              rs,gs,bs=d.split(); mask=ImageChops.lighter(ImageChops.lighter(rs,gs),bs)
+              changed=mask.width*mask.height-mask.histogram()[0]
+              name=key.replace('/','_')
+              pixels[key]={'size':a.size,'changedPixels':changed,'totalPixels':a.width*a.height,'differenceBounds':mask.getbbox(),
+                           'unmodifiedOriginalPixels':True,'visualReviewRequired':bool(changed)}
+              geometry[key]={'stock':witnesses(path),'candidate':witnesses(right[key])}
+              board=Image.new('RGB',(3*a.width,a.height+26),'white'); draw=ImageDraw.Draw(board)
+              for idx,(caption,img) in enumerate((('Stock',a),('Candidate',b),('Absolute RGB difference (unscaled)',d))):
+                  board.paste(img,(idx*a.width,26)); draw.text((idx*a.width+3,4),caption,fill='black')
+              board.save(visual/name)
+              print(key,changed,'changed original pixels; geometry witnesses',len(geometry[key]['stock']),flush=True)
+          delta=[k for k in geometry if geometry[k]['stock']!=geometry[k]['candidate']]
+          report={'stock':states[0],'candidate':states[1],'originalPixelComparison':pixels,'nativeWitnessGeometry':geometry,
+                  'note':'Nonzero pixel diffs are not declared identical; inspect stock/candidate/difference before making a visual-equivalence claim.'}
+          Path('paired-results.json').write_text(json.dumps(report,indent=2,sort_keys=True)+'\n')
+          if delta: raise SystemExit('native modal witness content or measured geometry differs: '+str(delta))
+          if states[0]!=states[1]:
+              difference=[k for k in states[0] if states[0][k]!=states[1][k]]
+              raise SystemExit('observed stock/candidate evidence differs in: '+', '.join(difference))
+          print('Same pinned inputs, native document/compiler receipts, five actual PageWiring tests, typed-key XCTest, six modal scenes and narrow Escape/reopen behavior. PNGs and trees retained per arm, not claimed pixel-identical.')
+          PYPAIR
+      - name: Preserve paired receipt comparison
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: channel-inactive-official-pair
+          path: |
+            paired-results.json
+            paired-visual/
+          if-no-files-found: warn
+          retention-days: 7
