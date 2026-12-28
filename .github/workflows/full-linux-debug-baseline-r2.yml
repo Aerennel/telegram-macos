@@ -1,0 +1,161 @@
+name: Full Linux Debug baseline R2 on current loom
+on:
+  push:
+    branches: [qa/full-linux-debug-baseline-r2]
+permissions:
+  contents: read
+env:
+  TELEGRAM_REF: 609ee8a78e36afda0d27dda0597ef51f894b56b4
+  IOS_REF: ab2c2ee06f717e6dbec69c5429e68085cc60f389
+jobs:
+  baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.TELEGRAM_REF }}
+          path: telegram
+          persist-credentials: false
+      - name: Record runner and checkout
+        run: |
+          set -euo pipefail
+          mkdir evidence
+          uname -a | tee evidence/system.txt
+          cat /etc/os-release >> evidence/system.txt
+          nproc | tee -a evidence/system.txt
+          free -h | tee -a evidence/system.txt
+          df -h | tee -a evidence/system.txt
+          test "$(git -C telegram rev-parse HEAD)" = "$TELEGRAM_REF"
+          git -C telegram rev-parse HEAD HEAD^{tree} | tee evidence/telegram-revision.txt
+          git -C telegram status --porcelain
+      - name: Install official build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends ca-certificates curl git python3 clang-18 lld-18 llvm-18 cmake ninja-build meson nasm gperf make patch perl pkg-config gcc \
+            libasound2-dev libpulse-dev libpipewire-0.3-dev libglib2.0-dev libgbm-dev libdrm-dev libegl-dev libgl-dev zlib1g-dev \
+            libx11-dev libxcomposite-dev libxdamage-dev libxext-dev libxfixes-dev libxrandr-dev libxtst-dev \
+            libfontconfig-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwebkit2gtk-4.1-dev \
+            libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev xvfb xauth xdotool fonts-dejavu-core mesa-vulkan-drivers
+          df -h
+      - name: Install pinned Swift from signed official release
+        run: |
+          set -euo pipefail
+          archive=swift-6.4.4-RELEASE-ubuntu24.04.tar.gz
+          url="https://download.swift.org/swift-6.4.4-release/ubuntu2404/swift-6.4.4-RELEASE/$archive"
+          install_dir="$RUNNER_TEMP/swift-6.4.4"
+          mkdir -p "$install_dir" "$RUNNER_TEMP/swift-release-keys"
+          chmod 700 "$RUNNER_TEMP/swift-release-keys"
+          curl --fail --location --retry 2 "$url" -o "$RUNNER_TEMP/$archive"
+          curl --fail --location --retry 2 "$url.sig" -o "$RUNNER_TEMP/$archive.sig"
+          curl --fail --location --retry 2 'https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x52BB7E3DE28A71BE22EC05FFEF80A866B47A981F' -o "$RUNNER_TEMP/swift-release-keys.asc"
+          gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --show-keys --with-colons "$RUNNER_TEMP/swift-release-keys.asc" | tee evidence/swift-key.txt
+          grep -Fxq 'fpr:::::::::52BB7E3DE28A71BE22EC05FFEF80A866B47A981F:' evidence/swift-key.txt
+          gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --import "$RUNNER_TEMP/swift-release-keys.asc"
+          gpg --batch --homedir "$RUNNER_TEMP/swift-release-keys" --status-fd=1 --verify "$RUNNER_TEMP/$archive.sig" "$RUNNER_TEMP/$archive" 2>&1 | tee evidence/swift-signature.txt
+          sha256sum "$RUNNER_TEMP/$archive" | tee evidence/swift-archive-sha256.txt
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$install_dir"
+          mapfile -t binaries < <(find "$install_dir" -path '*/usr/bin/swift' -print)
+          test "${#binaries[@]}" -eq 1
+          bin_dir="$(dirname "${binaries[0]}")"
+          test -x "$bin_dir/swift"
+          "$bin_dir/swift" --version | tee evidence/installed-swift.txt
+          grep -q 'Swift version 6.4.4' evidence/installed-swift.txt
+          echo "$bin_dir" >> "$GITHUB_PATH"
+          echo "PINNED_SWIFT_BIN=$bin_dir" >> "$GITHUB_ENV"
+          rm "$RUNNER_TEMP/$archive" "$RUNNER_TEMP/$archive.sig"
+      - name: Verify pinned compiler toolchains
+        run: |
+          set -euo pipefail
+          export PATH="$PINNED_SWIFT_BIN:$PATH"
+          test "$(command -v swift)" = "$PINNED_SWIFT_BIN/swift"
+          swift --version | tee evidence/compilers.txt
+          grep -q 'Swift version 6.4.4' evidence/compilers.txt
+          rustup --version | tee -a evidence/compilers.txt
+          rustup toolchain install 1.101.0 --profile minimal
+          rustup default 1.101.0
+          rustc --version | tee -a evidence/compilers.txt
+          cargo --version | tee -a evidence/compilers.txt
+          clang-18 --version | tee -a evidence/compilers.txt
+      - name: Clone public sources at exact revisions
+        working-directory: telegram
+        run: |
+          set -euo pipefail
+          git config --global url.https://github.com/.insteadOf git@github.com:
+          git submodule update --init -- packages/Loom third-party/widget-sandbox submodules/tlottie submodules/tg_owt submodules/tgcalls submodules/libprisma third-party/twidget submodules/tinyasr submodules/nova
+          git clone --filter=blob:none --single-branch --branch loom-macos-pin https://github.com/TelegramMessenger/Telegram-iOS.git submodules/telegram-ios
+          git -C submodules/telegram-ios checkout --detach "$IOS_REF"
+          test "$(git -C submodules/telegram-ios rev-parse HEAD)" = "$IOS_REF"
+          git -C submodules/telegram-ios submodule update --init -- third-party/mtproto-engine third-party/td/td
+          git submodule status | tee ../evidence/submodules.txt
+          git -C submodules/telegram-ios rev-parse HEAD | tee ../evidence/ios-revision.txt
+          for p in third-party/mtproto-engine third-party/td/td; do
+            printf '%s ' "$p"; git -C "submodules/telegram-ios/$p" rev-parse HEAD
+          done | tee ../evidence/ios-submodules.txt
+          df -h | tee ../evidence/disk-after-sources.txt
+      - name: Stage engine from official public branch
+        working-directory: telegram
+        run: |
+          set -euo pipefail
+          export CC=clang-18 CXX=clang++-18
+          python3 -B tools/engine/stage.py --jobs 3 "$RUNNER_TEMP/telegram-engine" 2>&1 | tee ../evidence/stage.log
+          test -f "$RUNNER_TEMP/telegram-engine/Package.swift"
+          test -f "$RUNNER_TEMP/telegram-engine/native/Cargo.toml"
+          # The official engine README explicitly permits deleting the unpacked Lean cache after staging.
+          if [ -d "$RUNNER_TEMP/telegram-engine/cache/lean-4.36.0" ]; then rm -rf "$RUNNER_TEMP/telegram-engine/cache/lean-4.36.0"; fi
+          df -h | tee ../evidence/disk-after-stage.txt
+      - name: Build full Debug Telegram from unchanged pinned source
+        working-directory: telegram
+        run: |
+          set -euo pipefail
+          export CC=clang-18 CXX=clang++-18
+          python3 -B packages/TelegramHost/build.py --engine "$RUNNER_TEMP/telegram-engine" --configuration debug --jobs 3 2>&1 | tee ../evidence/build.log
+          app="$(tail -n1 ../evidence/build.log)"
+          test -x "$app"
+          test "$(basename "$app")" = Telegram
+          realpath "$app" | tee ../evidence/program.txt
+          sha256sum "$app" | tee ../evidence/program-sha256.txt
+          ldd "$app" | tee ../evidence/program-libraries.txt
+          ! grep -q 'not found' ../evidence/program-libraries.txt
+          df -h | tee ../evidence/disk-after-build.txt
+      - name: Verify real offline sample app and page survey
+        working-directory: telegram
+        run: |
+          set -euo pipefail
+          app="$(cat ../evidence/program.txt)"
+          here="$(realpath ../evidence)"
+          mkdir -p "$RUNNER_TEMP/portal-sample-media" "$RUNNER_TEMP/portal-sample-account"
+          xvfb-run -a -s '-screen 0 1280x1000x24' timeout 180 "$app" --root "$RUNNER_TEMP/portal-sample-account" --sample "$RUNNER_TEMP/portal-sample-media" --day --size 1100x800 --open settings.general --wait 6 --shot "$here/settings-general.png" --tree "$here/settings-general.json" 2>&1 | tee "$here/sample.log"
+          python3 - "$here" <<'PY'
+          import json, pathlib, sys
+          p=pathlib.Path(sys.argv[1])
+          shot=(p/"settings-general.png").read_bytes()
+          assert shot.startswith(b"\x89PNG\r\n\x1a\n") and len(shot)>1000
+          tree=json.loads((p/"settings-general.json").read_text())
+          assert isinstance(tree,list) and len(tree)>5, "no actual UI tree"
+          texts=[str(x.get("text") or x.get("label") or "") for x in tree if isinstance(x,dict)]
+          assert any("General" in x or "Spell" in x or "Emoji" in x for x in texts), texts
+          print("Actual settings screen, UI elements",len(tree),texts[:30])
+          PY
+          python3 packages/TelegramHost/pages.py --program "$app" --only settings.general --jobs 1 --output "$here/pages.md" 2>&1 | tee "$here/pages.log"
+          test -s "$here/pages.md"
+          cat "$here/pages.md"
+          python3 - "$here/pages.md" <<'PY'
+          import sys,pathlib
+          lines=pathlib.Path(sys.argv[1]).read_text().splitlines()
+          rows=[line for line in lines if line.startswith("| `settings.general`")]
+          assert rows and all("| yes |" in line for line in rows), rows
+          print("Page survey opened settings.general:",rows)
+          PY
+      - name: Preserve exact logs and sample evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: full-linux-debug-baseline-r2-evidence
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 7
