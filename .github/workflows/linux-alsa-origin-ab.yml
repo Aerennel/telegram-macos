@@ -1,0 +1,189 @@
+name: ALSA loader paths with upstream ORIGIN preservation
+on:
+  push:
+    branches: [qa/linux-alsa-origin-ab]
+permissions:
+  contents: read
+env:
+  BASE: e10dfebd075b52ad94d8700101e1514a323b69b6
+  CANDIDATE: 07ce48e5d948c73c88bc551bca44c3e41a2204e9
+jobs:
+  packaging-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - if: runner.os == 'Windows'
+        shell: bash
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Run every packaging test on both exact revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$CANDIDATE"
+          test "$(git rev-parse HEAD^^)" = "$BASE"
+          mkdir -p evidence
+          python -B -X utf8 - <<'PY'
+          import json, os, pathlib, subprocess, sys
+          e=pathlib.Path('evidence').resolve()
+          statuses={}
+          ids={}
+          for arm,rev in [('base',os.environ['BASE']),('candidate',os.environ['CANDIDATE'])]:
+              subprocess.run(['git','checkout','--detach',rev],check=True)
+              assert subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()==rev
+              program="""import json,pathlib,sys,unittest
+          def cases(s):
+              for t in s:
+                  if isinstance(t,unittest.TestSuite): yield from cases(t)
+                  else: yield t.id()
+          s=unittest.defaultTestLoader.discover('tools/package-app',pattern='test_*.py')
+          ids=sorted(cases(s))
+          assert len(ids)==len(set(ids)) and len(ids)>100,ids
+          r=unittest.TextTestRunner(verbosity=2).run(s)
+          pathlib.Path(sys.argv[1]).write_text(json.dumps({'ids':ids,'run':r.testsRun,'skipped':[(t.id(),why) for t,why in r.skipped],'failed':[t.id() for t,_ in r.failures+r.errors]},indent=2))
+          sys.exit(not r.wasSuccessful())
+          """
+              p=subprocess.run([sys.executable,'-B','-X','utf8','-c',program,str(e/(arm+'.json'))],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+              (e/(arm+'.log')).write_bytes(p.stdout)
+              sys.stdout.buffer.write(p.stdout); sys.stdout.flush()
+              statuses[arm]=p.returncode
+              if (e/(arm+'.json')).exists(): ids[arm]=json.loads((e/(arm+'.json')).read_text())['ids']
+          if len(ids)==2:
+              old=set(ids['base']); new=set(ids['candidate'])
+              print('Removed IDs:',sorted(old-new),'Added IDs:',sorted(new-old))
+              assert not old-new
+          print('Exit codes:',statuses)
+          if any(statuses.values()): raise SystemExit(1)
+          PY
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: alsa-loader-packaging-tests-${{ matrix.os }}
+          path: evidence
+          retention-days: 7
+          if-no-files-found: warn
+  native-loader:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Install native ALSA and Speex test prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc libc6-dev binutils libasound2t64 libasound2-plugins libspeexdsp1
+          dpkg-query -W gcc libc6 binutils libasound2t64 libasound2-plugins libspeexdsp1
+      - name: Native ABI and emitted launcher real A/B
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          uname -a | tee evidence/platform.log
+          getconf GNU_LIBC_VERSION | tee -a evidence/platform.log
+          test "$(git rev-parse HEAD^)" = "$CANDIDATE"
+          test "$(git rev-parse HEAD^^)" = "$BASE"
+          git diff --check "$BASE" "$CANDIDATE"
+          git show "$BASE:tools/package-app/package.py" > "$RUNNER_TEMP/stock-package.py"
+          test "$(git hash-object "$RUNNER_TEMP/stock-package.py")" = 7c33fa5721c58c3e93b3aed60f47d8ed40ad410a
+          test "$(git hash-object tools/package-app/package.py)" = e8063c831cb98ec0bcc21590197d1cc40528f665
+          test "$(git hash-object tools/package-app/test_package.py)" = 2ed3fbc03192febe22fbcf6ae188db10ed2d6bd6
+          test "$(git hash-object .github/qa/launcher_qa.py)" = ffa834cbcd4014c277e599d674143ac8d903d031
+          python3 -B -u .github/qa/launcher_qa.py "$RUNNER_TEMP/stock-package.py" tools/package-app/package.py | tee evidence/native-loader-ab.log
+          grep -Fxq 'PASS totals per revision: 60 60' evidence/native-loader-ab.log
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: alsa-loader-native-${{ matrix.os }}
+          path: evidence
+          retention-days: 7
+          if-no-files-found: warn
+  lints:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.BASE }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 4
+          path: candidate
+          persist-credentials: false
+      - name: Fetch lint prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C base rev-parse HEAD)" = "$BASE"
+          test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE"
+          git config --global url.https://github.com/.insteadOf git@github.com:
+          for arm in base candidate; do
+            git -C "$arm" submodule update --init --depth 1 -- packages/Loom tools/agent-harness
+          done
+      - name: Actual official lints and localization A/B
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p lint-evidence
+          python3 -B - <<'PY'
+          import hashlib,json,os,pathlib,subprocess
+          evidence=pathlib.Path('lint-evidence')
+          names=['lint-swift-size','lint-deps','lint-libraries','lint-platform','lint-skin-coverage','lint-skin-branches','lint-native-ui','lint-screen-registrations']
+          statuses={}
+          bad=False
+          counts=[]
+          patches=[]
+          for arm in ['base','candidate']:
+            counts.append(json.loads(subprocess.check_output(['python3','-B','tools/lint-swift-size','--json'],cwd=arm)))
+            (evidence/(arm+'-size-counts.json')).write_text(json.dumps(counts[-1],indent=2))
+          print('Swift total',counts[0]['total'],counts[1]['total'])
+          assert counts[0]['total']==counts[1]['total']
+          assert counts[0]['units']==counts[1]['units']
+          for name in names:
+            vals=[]
+            for arm in ['base','candidate']:
+              extra=['--base',os.environ['BASE']] if name=='lint-native-ui' else []
+              proc=subprocess.run(['python3','-B','tools/'+name,'--ci',*extra],cwd=arm,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+              (evidence/(arm+'-'+name+'.log')).write_bytes(proc.stdout)
+              vals.append(proc.returncode)
+              print(name,arm,'exit',proc.returncode)
+              if proc.returncode:
+                print(proc.stdout.decode(errors='replace'))
+                bad=True
+            statuses[name]=vals
+          for arm in ['base','candidate']:
+            proc=subprocess.run(['python3','-B','tools/l10n','gen'],cwd=arm,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+            (evidence/(arm+'-l10n.log')).write_bytes(proc.stdout)
+            patch=subprocess.check_output(['git','diff','--binary','--ignore-submodules=all'],cwd=arm)
+            (evidence/(arm+'-l10n.patch')).write_bytes(patch)
+            patches.append(patch)
+            print(arm,'l10n exit',proc.returncode,'patch bytes',len(patch),'SHA256',hashlib.sha256(patch).hexdigest())
+            if proc.returncode or patch: bad=True
+          assert patches[0]==patches[1]
+          (evidence/'statuses.json').write_text(json.dumps(statuses,indent=2))
+          if bad: raise SystemExit(1)
+          PY
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: alsa-loader-lint-evidence
+          path: lint-evidence/
+          if-no-files-found: warn
+          retention-days: 7
