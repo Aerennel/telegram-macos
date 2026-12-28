@@ -125,6 +125,15 @@ jobs:
           # The official engine README explicitly permits deleting the unpacked Lean cache after staging.
           if [ -d "$RUNNER_TEMP/telegram-engine/cache/lean-4.36.0" ]; then rm -rf "$RUNNER_TEMP/telegram-engine/cache/lean-4.36.0"; fi
           df -h | tee ../evidence/disk-after-stage.txt
+      - name: Build the Telegram Rust bridge required by LoomDesktop
+        working-directory: telegram
+        run: |
+          set -euo pipefail
+          export CC=clang-18 CXX=clang++-18 CARGO_BUILD_JOBS=3
+          bash rust/app/build.sh 2>&1 | tee ../evidence/driver-rust-bridge.log
+          test -s rust/app/build/libloom_bridge.a
+          sha256sum rust/app/build/libloom_bridge.a | tee ../evidence/driver-rust-bridge-sha256.txt
+          echo "LOOM_RUST_LIBRARY=$PWD/rust/app/build" >> "$GITHUB_ENV"
       - name: Build the required official LoomDesktop mock driver host
         working-directory: telegram/packages/Loom/Devkit/desktop
         run: |
