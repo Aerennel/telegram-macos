@@ -1,13 +1,14 @@
-name: ChannelSettingsUI inactive opener native A-B (fork only)
+name: ChannelSettingsUI native A-B with official Loom compatibility fix (fork only)
 on:
   push:
     branches: [qa/channel-inactive-ab]
 permissions:
   contents: read
 env:
-  BASE: e177b413ac36f155abd7b2246fceb0191d2377e3
-  CANDIDATE: a4aa8a9a58a1e15e61ea21462cea12476a4ff3f4
+  BASE: affc88888827a672d9fc213181a6e2183222b3b0
+  CANDIDATE: 7a63aee9fa9ae56afc7902e56b177b59870b0b9b
   LOOM_REF: bb8b3753e1004b69ed38ac8c910c392353699e29
+  QA_LOOM_REF: e201e09077c461d3cc6650f115a2e88ba5b08213
   IOS_REF: ab2c2ee06f717e6dbec69c5429e68085cc60f389
 jobs:
   native:
@@ -18,9 +19,9 @@ jobs:
       matrix:
         include:
           - arm: stock
-            revision: e177b413ac36f155abd7b2246fceb0191d2377e3
+            revision: affc88888827a672d9fc213181a6e2183222b3b0
           - arm: candidate
-            revision: a4aa8a9a58a1e15e61ea21462cea12476a4ff3f4
+            revision: 7a63aee9fa9ae56afc7902e56b177b59870b0b9b
     env:
       TELEGRAM_REF: ${{ matrix.revision }}
     defaults:
@@ -124,10 +125,43 @@ jobs:
             printf '%s ' "$p"; git -C "submodules/telegram-ios/$p" rev-parse HEAD
           done | tee ../evidence/ios-submodules.txt
           df -h | tee ../evidence/disk-after-sources.txt
+      - name: Verify the official one-line Loom fix and apply it identically for native QA only
+        working-directory: telegram
+        run: |
+          set -euo pipefail
+          file=Sources/LoomUI/Renderer/RustHostedPage.swift
+          before=486c6fa6e90c5ebe7ab54fa24fd046cbd3bcee7e
+          after=e0cb820f5b03416508afde931142bc631a4c17df
+          test "$(git ls-tree HEAD -- packages/Loom)" = "$(printf '160000 commit %s\tpackages/Loom' "$LOOM_REF")"
+          test "$(git -C packages/Loom rev-parse HEAD)" = "$LOOM_REF"
+          git -C packages/Loom fetch --no-tags --depth=2 origin "$QA_LOOM_REF"
+          test "$(git -C packages/Loom show -s --format=%P "$QA_LOOM_REF")" = "$LOOM_REF"
+          test "$(git -C packages/Loom diff-tree --no-commit-id --raw --no-abbrev -r "$LOOM_REF" "$QA_LOOM_REF")" = "$(printf ':100644 100644 %s %s M\t%s' "$before" "$after" "$file")"
+          test "$(git -C packages/Loom diff --numstat "$LOOM_REF" "$QA_LOOM_REF")" = "$(printf '1\t1\t%s' "$file")"
+          git -C packages/Loom diff "$LOOM_REF" "$QA_LOOM_REF" -- "$file" | tee ../evidence/official-loom-compatibility.patch
+          git -C packages/Loom checkout --detach "$QA_LOOM_REF"
+          test -z "$(git -C packages/Loom status --porcelain --untracked-files=no)"
+          cat > "$RUNNER_TEMP/verify-qa-loom" <<'SH'
+          set -euo pipefail
+          root="$GITHUB_WORKSPACE/telegram"
+          file=Sources/LoomUI/Renderer/RustHostedPage.swift
+          expected=e0cb820f5b03416508afde931142bc631a4c17df
+          test "$(git -C "$root" rev-parse HEAD)" = "$TELEGRAM_REF"
+          test "$(git -C "$root" rev-parse "HEAD:packages/Loom")" = "$LOOM_REF"
+          test "$(git -C "$root/packages/Loom" rev-parse HEAD)" = "$QA_LOOM_REF"
+          test "$(git -C "$root/packages/Loom" rev-parse "HEAD:$file")" = "$expected"
+          test "$(git -C "$root/packages/Loom" hash-object "$file")" = "$expected"
+          SH
+          bash "$RUNNER_TEMP/verify-qa-loom"
+          printf '%s\n' 'Compatibility evidence only; not a successful build of the unmodified Telegram-pinned Loom.' \
+            "Telegram $TELEGRAM_REF; official gitlink $LOOM_REF; tested direct child $QA_LOOM_REF." \
+            "Previous exact-pin failure: https://github.com/Aerennel/telegram-macos/actions/runs/52381013668" | tee ../evidence/compatibility-provenance.txt
+          git submodule status packages/Loom | tee -a ../evidence/compatibility-provenance.txt
       - name: Stage engine from official public branch
         working-directory: telegram
         run: |
           set -euo pipefail
+          bash "$RUNNER_TEMP/verify-qa-loom"
           export CC=clang-18 CXX=clang++-18
           python3 -B tools/engine/stage.py --jobs 3 "$RUNNER_TEMP/telegram-engine" 2>&1 | tee ../evidence/stage.log
           test -f "$RUNNER_TEMP/telegram-engine/Package.swift"
@@ -139,6 +173,7 @@ jobs:
         working-directory: telegram
         run: |
           set -euo pipefail
+          bash "$RUNNER_TEMP/verify-qa-loom"
           export CC=clang-18 CXX=clang++-18 CARGO_BUILD_JOBS=3
           bash rust/app/build.sh 2>&1 | tee ../evidence/driver-rust-bridge.log
           test -s rust/app/build/libloom_bridge.a
@@ -148,6 +183,7 @@ jobs:
         working-directory: telegram/packages/Loom/Devkit/desktop
         run: |
           set -euo pipefail
+          bash "$RUNNER_TEMP/verify-qa-loom"
           export CC=clang-18 CXX=clang++-18 CARGO_BUILD_JOBS=3 LOOM_SWIFT_FLAGS="--jobs 3"
           # The documented generic x86_64 package is enough for the mock driver.
           # Capture remains enabled; do not omit any driver checks.
@@ -155,7 +191,7 @@ jobs:
           desktop="$(realpath dist/LoomDesktop/LoomDesktop)"
           test -x "$desktop"
           ldd "$desktop" | tee ../../../../../evidence/loom-desktop-libraries.txt
-          ! grep -q 'not found' ../../../../../evidence/loom-desktop-libraries.txt
+          if grep -Fq 'not found' ../../../../../evidence/loom-desktop-libraries.txt; then echo 'Missing runtime library' >&2; exit 1; fi
           sha256sum "$desktop" | tee ../../../../../evidence/loom-desktop-sha256.txt
           echo "LOOM_DESKTOP=$desktop" >> "$GITHUB_ENV"
           df -h | tee ../../../../../evidence/disk-after-loom-desktop.txt
@@ -164,6 +200,7 @@ jobs:
         working-directory: telegram
         run: |
           set -euo pipefail
+          bash "$RUNNER_TEMP/verify-qa-loom"
           xvfb-run -a -s '-screen 0 1600x1200x24' timeout 1800 tools/loom/loom drive channel.inactive --day --json 2>&1 | tee ../evidence/driver-day.log
           xvfb-run -a -s '-screen 0 1600x1200x24' timeout 1800 tools/loom/loom drive channel.inactive --night --json 2>&1 | tee ../evidence/driver-night.log
           df -h | tee ../evidence/disk-after-driver.txt
@@ -171,17 +208,19 @@ jobs:
         working-directory: telegram
         run: |
           set -euo pipefail
+          bash "$RUNNER_TEMP/verify-qa-loom"
           loomdir=packages/ChannelSettingsUI/Sources/ChannelSettingsUI/Loom
           find "$loomdir" -name '*.test.loom' | sort | tee ../evidence/loom-test-files.txt
           test "$(wc -l < ../evidence/loom-test-files.txt)" -eq 10
           xvfb-run -a -s '-screen 0 1600x1200x24' timeout 1800 tools/loom/loom test "$loomdir" --json 2>&1 | tee ../evidence/loom-tests.log
           tools/loom/loom check "$loomdir" --json 2>&1 | tee ../evidence/loom-check.log
-      - name: Build full Debug Telegram from pinned source
+      - name: Build full Debug Telegram with the official QA-only Loom fix
         if: ${{ !cancelled() && steps.driver.outcome == 'success' }}
         id: build
         working-directory: telegram
         run: |
           set -euo pipefail
+          bash "$RUNNER_TEMP/verify-qa-loom"
           export CC=clang-18 CXX=clang++-18
           python3 -B packages/TelegramHost/build.py --engine "$RUNNER_TEMP/telegram-engine" --configuration debug --jobs 3 2>&1 | tee ../evidence/build.log
           app="$(tail -n1 ../evidence/build.log)"
@@ -190,7 +229,7 @@ jobs:
           realpath "$app" | tee ../evidence/program.txt
           sha256sum "$app" | tee ../evidence/program-sha256.txt
           ldd "$app" | tee ../evidence/program-libraries.txt
-          ! grep -q 'not found' ../evidence/program-libraries.txt
+          if grep -Fq 'not found' ../evidence/program-libraries.txt; then echo 'Missing runtime library' >&2; exit 1; fi
           df -h | tee ../evidence/disk-after-build.txt
       - name: Clean full app normal sample before-or-after screenshots
         id: clean
@@ -198,16 +237,93 @@ jobs:
         working-directory: telegram
         run: |
           set -euo pipefail
+          bash "$RUNNER_TEMP/verify-qa-loom"
           app="$(cat ../evidence/program.txt)"
           here="$(realpath ../evidence)"
           probe="$(realpath ../harness/.github/qa/channel_inactive_probe.py)"
           xvfb-run -a -s '-screen 0 1280x1000x24' python3 -B "$probe" run --phase clean --app "$app" --out "$here/native-ui" 2>&1 | tee "$here/clean-ui.log"
+      - name: Verify narrow night modal, Escape and repeated opening in the clean full app
+        if: ${{ !cancelled() && steps.clean.outcome == 'success' }}
+        working-directory: telegram
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/verify-qa-loom"
+          app="$(cat ../evidence/program.txt)"
+          here="$(realpath ../evidence)"
+          xvfb-run -a -s '-screen 0 1280x1000x24' python3 -B - "$app" "$here/narrow-and-reopen" <<'PY'
+          import hashlib, json, os, re, subprocess, sys, tempfile
+          from pathlib import Path
+          from PIL import Image
+          app, out = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
+          out.mkdir(parents=True, exist_ok=False)
+          page = 'channel.inactive'
+          def need(ok, what):
+              if not ok: raise RuntimeError(what)
+          def invoke(label, args, data=None):
+              dst = out / label; dst.mkdir()
+              with tempfile.TemporaryDirectory(prefix='channel6779-') as name:
+                  d=Path(name); sample=d/'sample'; sample.mkdir()
+                  cmd=[str(app),'--root',str(d/'root'),'--sample',str(sample),'--night','--size','600x720']
+                  if data is not None:
+                      requests=d/'pages'; requests.write_text(data); cmd+=['--pages',str(requests)]
+                  cmd += args
+                  env=os.environ | {'HOME':name,'XDG_DATA_HOME':str(d/'data'),'XDG_CONFIG_HOME':str(d/'config'),
+                      'XDG_CACHE_HOME':str(d/'cache'),'TG_RUST_UI_PAGES':'0','TG_OFFLINE_SEED_ONLINE':'1','TG6779_PROBE':'0'}
+                  r=subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, timeout=220)
+                  log=r.stdout.decode(errors='replace').replace(name,'<sample>')
+                  (dst/'app.log').write_text(log)
+                  need(r.returncode==0, f'{label} Telegram returned {r.returncode}')
+                  need('TG6779_EVIDENCE ' not in log and 'unknown key escape' not in log.lower(), f'{label}: unexpected probe or unsupported key')
+                  return log
+          def shot(label, args):
+              p=out/label; png=p/'native.png'; tree=p/'tree.json'
+              invoke(label,args+['--shot',str(png),'--tree',str(tree)])
+              with Image.open(png) as im:
+                  im.load(); size=im.size
+                  need(im.format=='PNG' and 380<=size[0]<=800 and size[1]>=500,f'{label} expected narrow window, got {size}')
+              rows=json.loads(tree.read_text())
+              need(isinstance(rows,list) and rows, f'{label}: no native inspector rows')
+              visible=[r for r in rows if isinstance(r,dict) and r.get('visible') is not False]
+              tokens={f'{k}:{v.strip().lower()}' for r in visible for k in ('id','text','label','title')
+                      if isinstance((v:=r.get(k)),str) and v.strip()}
+              need(len(tokens)>=2,f'{label}: no identifiable native UI')
+              return tokens, {'size':size,'visibleRows':len(visible),'nativePngSha256':hashlib.sha256(png.read_bytes()).hexdigest()}
+          base,b=shot('main-control',['--wait','14'])
+          before,o=shot('open',['--open',page,'--wait','14'])
+          after,c=shot('escape',['--open',page,'--wait','14','--key','escape','--wait','1'])
+          markers={'id:_id_loading','id:_id_text','id:_id_premium'}
+          markers.update(k+':'+x for k in ('text','label','title') for x in ('least active','limit reached','too many groups and channels'))
+          witnesses=(before-base)&markers
+          need(witnesses,'No page-specific native marker unique to the open modal versus main control')
+          need(not witnesses & after, 'Inactive-channel modal still visible after Escape')
+          need(len(after & base)>=2 and b['size']==c['size']==o['size'] and o['nativePngSha256']!=c['nativePngSha256'],
+               'Could not distinguish the dismissed modal and an actual main-window control')
+          data=(json.dumps({'id':page,'state':{'reason':'Join.ChannelsTooMuch'}})+'\n')*2
+          s=out/'reopen'
+          log=invoke('reopen',['--shot',str(s/'survey.png'),'--wait','1000000'],data)
+          events=[]; reported=[]
+          for line in log.splitlines():
+              m=re.fullmatch(r'page-(ready|opens|shown|refused|closed|end)(?: (.*))?',line.strip())
+              if not m: continue
+              kind,rest=m.groups(); events.append(kind)
+              if kind in ('opens','closed'): need(rest==page,'Wrong page in survey: '+str(rest))
+              if kind=='shown':
+                  obj=json.loads(rest); need(isinstance(obj.get('texts'),list) and obj.get('count',0)>0,'Empty native page survey')
+                  reported.append({'count':obj['count'],'texts':obj['texts'],'kinds':obj.get('kinds')})
+          need(events==['ready','opens','shown','closed','opens','shown','closed','end'], 'Expected two complete open/use-close cycles; got '+str(events))
+          need(len(reported)==2, 'Missing repeated survey evidence')
+          result=dict(control=b,opened=o,escape=c,modalWitnesses=sorted(witnesses),sharedMainMarkers=len(after & base),reopened=reported,eventOrder=events)
+          (out/'verified.json').write_text(json.dumps(result,ensure_ascii=False,indent=2)+'\n')
+          print(json.dumps(result,ensure_ascii=False,sort_keys=True))
+          PY
       - name: Install same disposable DEBUG-only host entry on both arms
         id: overlay
         if: ${{ !cancelled() && steps.clean.outcome == 'success' }}
         working-directory: telegram
         run: |
           set -euo pipefail
+          bash "$RUNNER_TEMP/verify-qa-loom"
           git diff --name-only --ignore-submodules=all | sort > ../evidence/before-overlay-files.txt
           python3 -B ../harness/.github/qa/channel_inactive_probe.py install --root "$PWD"
           git diff --name-only --ignore-submodules=all | sort > ../evidence/after-overlay-files.txt
@@ -223,6 +339,7 @@ jobs:
         working-directory: telegram
         run: |
           set -euo pipefail
+          bash "$RUNNER_TEMP/verify-qa-loom"
           export CC=clang-18 CXX=clang++-18
           python3 -B packages/TelegramHost/build.py --only-app --engine "$RUNNER_TEMP/telegram-engine" --configuration debug --jobs 3 2>&1 | tee ../evidence/probe-build.log
           app="$(tail -n1 ../evidence/probe-build.log)"
@@ -230,13 +347,14 @@ jobs:
           realpath "$app" | tee ../evidence/probe-program.txt
           sha256sum "$app" | tee ../evidence/probe-program-sha256.txt
           ldd "$app" | tee ../evidence/probe-program-libraries.txt
-          ! grep -q 'not found' ../evidence/probe-program-libraries.txt
+          if grep -Fq 'not found' ../evidence/probe-program-libraries.txt; then echo 'Missing runtime library' >&2; exit 1; fi
       - name: Native action path on actual offline sample app
         id: probe_run
         if: ${{ !cancelled() && steps.probe_build.outcome == 'success' }}
         working-directory: telegram
         run: |
           set -euo pipefail
+          bash "$RUNNER_TEMP/verify-qa-loom"
           app="$(cat ../evidence/probe-program.txt)"
           here="$(realpath ../evidence)"
           probe="$(realpath ../harness/.github/qa/channel_inactive_probe.py)"
@@ -247,13 +365,15 @@ jobs:
         working-directory: telegram
         run: |
           set -euo pipefail
+          bash "$RUNNER_TEMP/verify-qa-loom"
           git restore --source="$TELEGRAM_REF" -- packages/TelegramHost/Package.swift packages/TelegramHost/Sources/TelegramStart/StartApp.swift
           git diff --exit-code -- packages/TelegramHost/Package.swift packages/TelegramHost/Sources/TelegramStart/StartApp.swift
-      - name: Run issue-named PageWiring tests on exact production revision
+      - name: Run issue-named PageWiring tests on original Telegram app sources with QA Loom fix
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         working-directory: telegram
         run: |
           set -euo pipefail
+          bash "$RUNNER_TEMP/verify-qa-loom"
           export CC=clang-18 CXX=clang++-18
           app="$(cat ../evidence/program.txt)"
           here="$(realpath ../evidence)"
@@ -263,7 +383,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: channel-inactive-${{ matrix.arm }}-evidence
+          name: channel-inactive-${{ matrix.arm }}-loom-compat-evidence
           path: evidence/
           if-no-files-found: error
           retention-days: 7
@@ -282,7 +402,7 @@ jobs:
           fetch-depth: 4
           path: candidate
           persist-credentials: false
-      - name: Fetch lint prerequisites
+      - name: Fetch lint prerequisites at their unmodified official gitlinks
         shell: bash
         run: |
           set -euo pipefail
