@@ -393,13 +393,15 @@ jobs:
           app, out = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
           out.mkdir(parents=True, exist_ok=False)
           page = 'channel.inactive'
+          logical = (600,720)
+          scale = 2
           def need(ok, what):
               if not ok: raise RuntimeError(what)
           def invoke(label, args, data=None):
               dst = out / label; dst.mkdir()
               with tempfile.TemporaryDirectory(prefix='channel6779-') as name:
                   d=Path(name); sample=d/'sample'; sample.mkdir()
-                  cmd=[str(app),'--root',str(d/'root'),'--sample',str(sample),'--night','--size','600x720']
+                  cmd=[str(app),'--root',str(d/'root'),'--sample',str(sample),'--night','--size',f'{logical[0]}x{logical[1]}','--scale',str(scale)]
                   if data is not None:
                       requests=d/'pages'; requests.write_text(data); cmd+=['--pages',str(requests)]
                   cmd += args
@@ -420,14 +422,16 @@ jobs:
               invoke(label,args+['--shot',str(png),'--tree',str(tree)])
               with Image.open(png) as im:
                   im.load(); size=im.size
-                  need(im.format=='PNG' and 380<=size[0]<=800 and size[1]>=500,f'{label} expected narrow window, got {size}')
+                  # --size is in logical points; the real host captures the framebuffer at --scale.
+                  need(im.format=='PNG' and size==(logical[0]*scale,logical[1]*scale),
+                       f'{label} expected exactly {logical}pt at {scale}x, got {size}px')
               rows=json.loads(tree.read_text())
               need(isinstance(rows,list) and rows, f'{label}: no native inspector rows')
               visible=[r for r in rows if isinstance(r,dict) and r.get('visible') is not False]
               tokens={f'{k}:{v.strip().lower()}' for r in visible for k in ('id','text','label','title')
                       if isinstance((v:=r.get(k)),str) and v.strip()}
               need(len(tokens)>=2,f'{label}: no identifiable native UI')
-              return tokens, {'size':size,'visibleRows':len(visible),'nativePngSha256':hashlib.sha256(png.read_bytes()).hexdigest()}
+              return tokens, {'size':size,'logicalPoints':logical,'captureScale':scale,'visibleRows':len(visible),'nativePngSha256':hashlib.sha256(png.read_bytes()).hexdigest()}
           base,b=shot('main-control',['--wait','14'])
           before,o=shot('open',['--open',page,'--wait','14'])
           after,c=shot('escape',['--open',page,'--wait','14','--key','escape','--wait','1'])
@@ -712,7 +716,7 @@ jobs:
               narrow=jobject(root/'narrow-and-reopen/verified.json')
               isolated=list(narrow['isolatedProfiles'].values())
               if len(isolated)!=4 or len(set(isolated)|profiles)!=10 or narrow['rustPageOverride'] is not None: raise SystemExit('wrong narrow profiles')
-              narrow_effects={'size':narrow['opened']['size'],'closedSize':narrow['escape']['size'],
+              narrow_effects={'size':narrow['opened']['size'],'closedSize':narrow['escape']['size'],'logicalPoints':narrow['opened']['logicalPoints'],'captureScale':narrow['opened']['captureScale'],
                               'modalWitnesses':narrow['modalWitnesses'],'eventOrder':narrow['eventOrder']}
               states.append({'declaredCases':manifest['declaredCases'],'inputs':manifest['inputs'],'scenes':scenes,'narrow':narrow_effects,
                              'documents':{stem:r['nativeSummary'] for stem,r in docs.items()},'compiler':[compiler['receipt']['files'],compiler['receipt']['checked']],
