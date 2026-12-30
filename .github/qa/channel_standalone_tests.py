@@ -19,10 +19,10 @@ CASES = {
         'testARefusedSettingOfAGroupIsNotShownAsSaved',
         'testChannelReactionsShowsTheRequiredBoostLevel',
         'testAGroupIsGivenOnlyAPackOfTheKindItsPageIsFor',
-    ), '21d2a3ec03edce7d2356c7893bd61de629bfcbc6'),
+    ), 'a1a4296bbbddc3c3766e4d786e7df8177f6d5a27'),
     'FeatureNavigation': ('FeatureNavigationAppActionsTests', (
         'testFeatureNavigationAppActionsRegisterByTypedKey',
-    ), '5d0230546a2d3a396de03e52a74b8f9cb450d163'),
+    ), '87213ee802e5e4622c3e4dbf6ba852ba83098d8b'),
 }
 
 # All named undefined references actually shown in job 162053817751; ld.lld stopped after its error limit.

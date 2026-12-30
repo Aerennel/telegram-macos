@@ -5,10 +5,10 @@ on:
 permissions:
   contents: read
 env:
-  BASE: eb26fd232adad5ba80ac3611584ad8042b3c8e15
-  CANDIDATE: be35041edbf0d6c84110e7dd81cd6a15081ea1e2
-  LOOM_REF: 62cbfc120e7f08d803371184e1b9e958160b0bae
-  IOS_REF: 8db26a48fea62d9f5cff6fd73783f1e74fdf487c
+  BASE: a7b80bbe5140f1f7a8056193d573a15ed0254f15
+  CANDIDATE: 5de82aa60863ae8541b05a71389a16147e77c343
+  LOOM_REF: 1be4d1119016d35a259ba3063980c4d4f13bc825
+  IOS_REF: d62a89b342c4ab882b6f6fd3515d24b5a45b38d3
 jobs:
   native:
     if: github.repository == 'Aerennel/telegram-macos'
@@ -19,9 +19,9 @@ jobs:
       matrix:
         include:
           - arm: stock
-            revision: eb26fd232adad5ba80ac3611584ad8042b3c8e15
+            revision: a7b80bbe5140f1f7a8056193d573a15ed0254f15
           - arm: candidate
-            revision: be35041edbf0d6c84110e7dd81cd6a15081ea1e2
+            revision: 5de82aa60863ae8541b05a71389a16147e77c343
     env:
       TELEGRAM_REF: ${{ matrix.revision }}
       TG_ISOLATED_PROFILE: ch6779-${{ matrix.arm }}
@@ -58,13 +58,16 @@ jobs:
           df -h | tee -a evidence/system.txt
           test "$(git -C telegram rev-parse HEAD)" = "$TELEGRAM_REF"
           git -C telegram rev-parse HEAD HEAD^{tree} | tee evidence/telegram-revision.txt
-          stock=786869d8882cca866e3ff2370fe15b47a023c3de
-          candidate=43aa7193a50b2d2bacf50dfdccdbeb07f23eb5c7
+          stock=7f98ee2ec03310e3b8bb70d15041a1f6cf186c92
+          candidate=5aef1c5babb13caa9b98ac0756937e1f3f8d5e1d
           expect="$stock"; if [ "$ARM" = candidate ]; then expect="$candidate"; fi
           test "$(git -C telegram rev-parse HEAD^{tree})" = "$expect"
           f=packages/AuthUI/Sources/AuthUI/SignInRequests.swift
-          test "$(git -C telegram hash-object --no-filters "$f")" = c2ca6bd4e58898d25261f834f2520f92fda5c4a4
+          test "$(git -C telegram hash-object --no-filters "$f")" = 9e47dedb7be62ea3e461e87360f0254e080bf977
           sed -n '944p' "telegram/$f" | grep -Eq '^[[:space:]]*default:[[:space:]]*return "generic"'
+          f=packages/StarsUI/Sources/StarsUI/GiftStickerHost.swift
+          test "$(git -C telegram hash-object --no-filters "$f")" = 11cc29eb36aa9032fd8bb53d8d832194ba3ffae3
+          grep -Fq 'view.prioritizesScrollFrames = true' "telegram/$f"
           git -C telegram status --porcelain
       - name: Verify native document inputs and existing host/test sources before building
         id: inputs
@@ -78,14 +81,14 @@ jobs:
           docs=Path('packages/ChannelSettingsUI/Sources/ChannelSettingsUI/Loom')
           res=Path('packages/LoomTelegram/Sources/LoomTelegram/Resources')
           strings=Path('Telegram-Mac/en.lproj/Localizable.strings')
-          pinned={docs:'bffb2e07b61e5d82645544151a2972bf718603b1',res:'a951fbcab9f2af54c564ac01b2ab368f2211d49e',
-                  strings:'400f478a59608a8ae762ae815d8750a948d36ce8',
-                  Path('packages/TelegramHost/Package.swift'):'8ba3601ea0c0ad71e97bc8cd12ed3d4cb5e9b821',
-                  Path('packages/TelegramHost/Sources/TelegramStart/StartApp.swift'):'d66e65d04b661fa530203869f2653a789e49e6aa',
-                  Path('packages/AppWiring/Tests/AppWiringTests/PageWiringTests.swift'):'21d2a3ec03edce7d2356c7893bd61de629bfcbc6',
-                  Path('packages/FeatureNavigation/Tests/FeatureNavigationTests/FeatureNavigationAppActionsTests.swift'):'5d0230546a2d3a396de03e52a74b8f9cb450d163'}
-          counts={'channel.discussion':12,'channel.groupemojipack':6,'channel.groupstickerset':11,'channel.inactive':9,
-                  'channel.reactions':11,'channel.suggestpost':17,'channel.visibility':32,'forum.settings':8,'forum.topic':22,'peerinfo.reactions':11}
+          pinned={docs:'8b79d736dc292554cf1d4ed866766861e62ed334',res:'d09b398e8e5e3d50e33431b28cbab849c1feec52',
+                  strings:'adf594446aa099f110da39286da263ea4fae536c',
+                  Path('packages/TelegramHost/Package.swift'):'a115df790bb7b1d6fe3e99f3fedca7205f0a7fa7',
+                  Path('packages/TelegramHost/Sources/TelegramStart/StartApp.swift'):'1dec098fdb6010a735feded4041f0a1029a31a77',
+                  Path('packages/AppWiring/Tests/AppWiringTests/PageWiringTests.swift'):'a1a4296bbbddc3c3766e4d786e7df8177f6d5a27',
+                  Path('packages/FeatureNavigation/Tests/FeatureNavigationTests/FeatureNavigationAppActionsTests.swift'):'87213ee802e5e4622c3e4dbf6ba852ba83098d8b'}
+          counts={'channel.discussion':12,'channel.groupemojipack':6,'channel.groupstickerset':15,'channel.inactive':9,
+                  'channel.reactions':12,'channel.suggestpost':18,'channel.visibility':36,'forum.settings':8,'forum.topic':23,'peerinfo.reactions':11}
           def git(*args):
               return subprocess.check_output(['git',*map(str,args)])
           def need(ok,why):
@@ -114,10 +117,10 @@ jobs:
               names=re.findall(r'^test "([^"\n]+)"\s*\{',p.read_text(),re.MULTILINE)
               need(len(names)==len(set(names))==counts[stem] and (docs/(stem+'.loom')).is_file(),'wrong fixture '+stem)
               declared[stem]=names
-          need(sum(map(len,declared.values()))==139,'incomplete declared cases')
+          need(sum(map(len,declared.values()))==150,'incomplete declared cases')
           data={'inputs':inventory,'declaredCases':declared,'isolatedProfile':os.environ['TG_ISOLATED_PROFILE'],'revision':os.environ['TELEGRAM_REF']}
           Path('../evidence/input-manifest.json').write_text(json.dumps(data,indent=2,sort_keys=True)+'\n')
-          print('Pinned 34 documents including ten sidecars with 139 cases; pinned host entries, test sources, locale, and full resource tree.')
+          print('Pinned 34 documents including ten sidecars with 150 cases; pinned host entries, test sources, locale, and full resource tree.')
           PYINPUT
       - name: Install official build dependencies
         run: |
@@ -176,7 +179,7 @@ jobs:
           git submodule update --init -- packages/Loom third-party/widget-sandbox submodules/tlottie submodules/tg_owt submodules/tgcalls submodules/libprisma third-party/twidget submodules/tinyasr submodules/nova
           # TelegramCoreBackend now declares LocalAgent unconditionally, including Linux.
           git submodule update --init --recursive -- tools/agent-harness
-          test "$(git rev-parse HEAD:tools/agent-harness)" = 28f4c12ce769e84a6045f62d198388edc10147b9
+          test "$(git rev-parse HEAD:tools/agent-harness)" = 284f9c73f984a0e5de88059275a1bd75ede21bec
           test "$(git -C tools/agent-harness rev-parse HEAD)" = "$(git rev-parse HEAD:tools/agent-harness)"
           test "$(git -C tools/agent-harness rev-parse HEAD:third-party/agent-desktop)" = b0b7277bea09b770ef9d1fb45aad667bc432cd57
           test "$(git -C tools/agent-harness/third-party/agent-desktop rev-parse HEAD)" = b0b7277bea09b770ef9d1fb45aad667bc432cd57
@@ -194,6 +197,10 @@ jobs:
           test "$(git -C submodules/telegram-ios rev-parse HEAD)" = "$IOS_REF"
           git -C submodules/telegram-ios submodule update --init -- third-party/mtproto-engine third-party/td/td
           test "$(git -C packages/Loom rev-parse HEAD)" = "$LOOM_REF"
+          f=Sources/LoomUI/Portable/PortableLoomView.swift
+          test "$(git -C packages/Loom rev-parse "HEAD:$f")" = 53b6f6b7395f614b99ab27b954430a284626af0f
+          test "$(git -C packages/Loom hash-object --no-filters "$f")" = 53b6f6b7395f614b99ab27b954430a284626af0f
+          grep -Fq 'public var prioritizesScrollFrames = false' "packages/Loom/$f"
           git submodule status | tee ../evidence/submodules.txt
           git -C submodules/telegram-ios rev-parse HEAD | tee ../evidence/ios-revision.txt
           for p in third-party/mtproto-engine third-party/td/td; do
@@ -209,7 +216,7 @@ jobs:
           root="$GITHUB_WORKSPACE/telegram"
           dir="$root/packages/Loom"
           f=Sources/LoomUI/Renderer/RustHostedPage.swift
-          sha=0f8b3ac221258de28a6d29358a40bc792ac8af4e
+          sha=d1486c90e5f736dc5698370f176905766598de6b
           test "$(git -C "$root" rev-parse HEAD)" = "$TELEGRAM_REF"
           test "$(git -C "$root" ls-tree HEAD -- packages/Loom)" = "$(printf '160000 commit %s\tpackages/Loom' "$LOOM_REF")"
           test "$(git -C "$dir" rev-parse HEAD)" = "$LOOM_REF"
@@ -284,7 +291,7 @@ jobs:
           xvfb-run -a -s '-screen 0 1600x1200x24' timeout 1800 tools/loom/loom drive channel.inactive --day --json 2>&1 | tee ../evidence/driver-day.log
           xvfb-run -a -s '-screen 0 1600x1200x24' timeout 1800 tools/loom/loom drive channel.inactive --night --json 2>&1 | tee ../evidence/driver-night.log
           df -h | tee ../evidence/disk-after-driver.txt
-      - name: Run every native LoomDesktop sidecar under Xvfb (139 cases)
+      - name: Run every native LoomDesktop sidecar under Xvfb (150 cases)
         id: documents
         if: ${{ !cancelled() && steps.driver.outcome == 'success' }}
         working-directory: telegram
@@ -331,9 +338,9 @@ jobs:
               print(stem,expected,lines,run.returncode,flush=True)
               if not ok: print((stdout+'\n'+run.stderr.decode(errors='replace'))[-6000:],flush=True)
           (dest/'results.json').write_text(json.dumps(results,indent=2)+'\n')
-          if len(results)!=10 or sum(v['expected'] for v in results.values())!=139 or not all(v['ok'] for v in results.values()):
+          if len(results)!=10 or sum(v['expected'] for v in results.values())!=150 or not all(v['ok'] for v in results.values()):
               raise SystemExit('native sidecar failure or missing receipts')
-          print('Native executable receipts: 10/10 files, 139/139 tests; no filtered tests.')
+          print('Native executable receipts: 10/10 files, 150/150 tests; no filtered tests.')
           PYTEST
       - name: Run the separate official compiler check on all 34 inputs
         id: compiler
@@ -588,7 +595,7 @@ jobs:
           from pathlib import Path
           rows=Path('lint-evidence/delta.txt').read_text().splitlines()
           expected=[":100644 100644 ef66ae125f5e22eadc5f645a15e38def85491fb3 657802e3487e341d73f9734069def978e997f2cd M\tpackages/ChannelSettingsUI/Sources/ChannelSettingsUI/InactiveChannelsUI/InactiveChannelsAppActions.swift",
-                    ":100644 100644 fe04a9a0d5e1d73cec2afcde0c309662236034aa e2add8e6a3cccd954759641e92dee23c29897863 M\ttools/lint-swift-size.baseline.json"]
+                    ":100644 100644 153de80df1ba9443d095a2218af8eeb99bf0ff26 e4e246c78575125ce982a81d7e7528b244463c5c M\ttools/lint-swift-size.baseline.json"]
           if rows!=expected: raise SystemExit('unexpected A/B tree delta: '+repr(rows))
           DELTA
           python3 -B - <<'PY'
@@ -657,7 +664,7 @@ jobs:
           dest=pathlib.Path('paired')
           def read(arm):
               raw=json.loads((dest/('channel-inactive-'+arm+'-official-evidence')/'document-tests/results.json').read_text())
-              if len(raw)!=10 or sum(row['expected'] for row in raw.values())!=139 or not all(x['complete'] for x in raw.values()): raise SystemExit('incomplete native declarations/results: '+arm)
+              if len(raw)!=10 or sum(row['expected'] for row in raw.values())!=150 or not all(x['complete'] for x in raw.values()): raise SystemExit('incomplete native declarations/results: '+arm)
               return {k:v['failures'] for k,v in raw.items()}
           both={i:read(i) for i in ('stock','candidate')}
           pathlib.Path('paired-doc-failures.json').write_text(json.dumps(both,indent=2,sort_keys=True)+'\n')
@@ -778,9 +785,9 @@ jobs:
       matrix:
         include:
           - arm: stock
-            revision: eb26fd232adad5ba80ac3611584ad8042b3c8e15
+            revision: a7b80bbe5140f1f7a8056193d573a15ed0254f15
           - arm: candidate
-            revision: be35041edbf0d6c84110e7dd81cd6a15081ea1e2
+            revision: 5de82aa60863ae8541b05a71389a16147e77c343
     env:
       TELEGRAM_REF: ${{ matrix.revision }}
       TG_ISOLATED_PROFILE: ch6779-${{ matrix.arm }}
@@ -799,7 +806,7 @@ jobs:
       - name: Verify the observer
         run: |
           cd harness/.github/qa
-          echo '796a90e80b85586ee998ebb07e654b3380ab34572ffa5f20ae34cc534746146d  channel_standalone_tests.py' | sha256sum -c
+          echo 'db3420ebe70438797404897eb82faed7d547cdfe652dde74d285c0e1ae71a824  channel_standalone_tests.py' | sha256sum -c
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ env.TELEGRAM_REF }}
@@ -816,13 +823,16 @@ jobs:
           df -h | tee -a evidence/system.txt
           test "$(git -C telegram rev-parse HEAD)" = "$TELEGRAM_REF"
           git -C telegram rev-parse HEAD HEAD^{tree} | tee evidence/telegram-revision.txt
-          stock=786869d8882cca866e3ff2370fe15b47a023c3de
-          candidate=43aa7193a50b2d2bacf50dfdccdbeb07f23eb5c7
+          stock=7f98ee2ec03310e3b8bb70d15041a1f6cf186c92
+          candidate=5aef1c5babb13caa9b98ac0756937e1f3f8d5e1d
           expect="$stock"; if [ "$ARM" = candidate ]; then expect="$candidate"; fi
           test "$(git -C telegram rev-parse HEAD^{tree})" = "$expect"
           f=packages/AuthUI/Sources/AuthUI/SignInRequests.swift
-          test "$(git -C telegram hash-object --no-filters "$f")" = c2ca6bd4e58898d25261f834f2520f92fda5c4a4
+          test "$(git -C telegram hash-object --no-filters "$f")" = 9e47dedb7be62ea3e461e87360f0254e080bf977
           sed -n '944p' "telegram/$f" | grep -Eq '^[[:space:]]*default:[[:space:]]*return "generic"'
+          f=packages/StarsUI/Sources/StarsUI/GiftStickerHost.swift
+          test "$(git -C telegram hash-object --no-filters "$f")" = 11cc29eb36aa9032fd8bb53d8d832194ba3ffae3
+          grep -Fq 'view.prioritizesScrollFrames = true' "telegram/$f"
           git -C telegram status --porcelain
       - name: Verify exact original test classes, package graph, and unchanged linker recipe
         working-directory: telegram
@@ -832,15 +842,15 @@ jobs:
           import json,subprocess
           from pathlib import Path
           pins={
-           'packages/AppWiring/Tests/AppWiringTests/PageWiringTests.swift':'21d2a3ec03edce7d2356c7893bd61de629bfcbc6',
-           'packages/FeatureNavigation/Tests/FeatureNavigationTests/FeatureNavigationAppActionsTests.swift':'5d0230546a2d3a396de03e52a74b8f9cb450d163',
+           'packages/AppWiring/Tests/AppWiringTests/PageWiringTests.swift':'a1a4296bbbddc3c3766e4d786e7df8177f6d5a27',
+           'packages/FeatureNavigation/Tests/FeatureNavigationTests/FeatureNavigationAppActionsTests.swift':'87213ee802e5e4622c3e4dbf6ba852ba83098d8b',
            'packages/AppWiring/Package.swift':'7e0112eea896c930372cda07b35a9bc042dbda38',
-           'packages/FeatureNavigation/Package.swift':'931421142f5ff96221efefa0de0ef42aa05ea98a',
+           'packages/FeatureNavigation/Package.swift':'114ac6077cbd0e6177174553f8164487d07493c2',
            'packages/TelegramRust/Package.swift':'0614bd5a61c3757356244a9db3db1c2823faa1b4',
            'packages/PlatformServices/Package.swift':'db65ba94dc922645d3f8d61cf98dffabe4635da6',
-           'tools/engine/README.md':'8aa4ae9a33b35cab84cf1ba57a2d631d921a9ba8',
-           'rust/app/build.sh':'2060c5dfd80a1de9289cdce3c22663b54fdea4b4',
-           'packages/TelegramHost/build.py':'d256ff21f9c0c61052d6bd0e2ae2249231a4b548',
+           'tools/engine/README.md':'5860c69b336fd7f4fa51d61232a0f54102c7b2ab',
+           'rust/app/build.sh':'cc7a98659f090b0726e8b2c1c1d015e62cd6a10b',
+           'packages/TelegramHost/build.py':'1d9f038cc69be993984b14ad85a4346d55c6bf6a',
           }
           for path,sha in pins.items():
               git=lambda *a: subprocess.check_output(['git',*a],text=True).strip()
@@ -904,7 +914,7 @@ jobs:
           git submodule update --init -- packages/Loom third-party/widget-sandbox submodules/tlottie submodules/tg_owt submodules/tgcalls submodules/libprisma third-party/twidget submodules/tinyasr submodules/nova
           # TelegramCoreBackend now declares LocalAgent unconditionally, including Linux.
           git submodule update --init --recursive -- tools/agent-harness
-          test "$(git rev-parse HEAD:tools/agent-harness)" = 28f4c12ce769e84a6045f62d198388edc10147b9
+          test "$(git rev-parse HEAD:tools/agent-harness)" = 284f9c73f984a0e5de88059275a1bd75ede21bec
           test "$(git -C tools/agent-harness rev-parse HEAD)" = "$(git rev-parse HEAD:tools/agent-harness)"
           test "$(git -C tools/agent-harness rev-parse HEAD:third-party/agent-desktop)" = b0b7277bea09b770ef9d1fb45aad667bc432cd57
           test "$(git -C tools/agent-harness/third-party/agent-desktop rev-parse HEAD)" = b0b7277bea09b770ef9d1fb45aad667bc432cd57
@@ -922,6 +932,10 @@ jobs:
           test "$(git -C submodules/telegram-ios rev-parse HEAD)" = "$IOS_REF"
           git -C submodules/telegram-ios submodule update --init -- third-party/mtproto-engine third-party/td/td
           test "$(git -C packages/Loom rev-parse HEAD)" = "$LOOM_REF"
+          f=Sources/LoomUI/Portable/PortableLoomView.swift
+          test "$(git -C packages/Loom rev-parse "HEAD:$f")" = 53b6f6b7395f614b99ab27b954430a284626af0f
+          test "$(git -C packages/Loom hash-object --no-filters "$f")" = 53b6f6b7395f614b99ab27b954430a284626af0f
+          grep -Fq 'public var prioritizesScrollFrames = false' "packages/Loom/$f"
           git submodule status | tee ../evidence/submodules.txt
           git -C submodules/telegram-ios rev-parse HEAD | tee ../evidence/ios-revision.txt
           for p in third-party/mtproto-engine third-party/td/td; do
